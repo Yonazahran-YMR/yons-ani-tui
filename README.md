@@ -12,6 +12,11 @@ A terminal UI for managing your anime watchlist, browsing metadata & covers, and
 
 ## Requirements
 
+The universal (non-kitty) path adds no extra dependencies: `chafa` from the
+distro repos renders covers, everything else is Python standard library. On
+kitty the original kitty-graphics path is used unchanged.
+
+
 ### System dependencies
 - **Required**: `python3`, `ani-cli` (and/or `toru`), `mpv`, `fzf`
 - **Recommended**: `kitty` (for high-res covers, 2× titles, and in-terminal video), `chafa`, `Pillow`
@@ -71,8 +76,30 @@ ani-tui
 | `d` | Delete selected entry |
 | `i` | Fetch/refresh AniList info |
 | `/` | Filter watchlist |
+| `s` | Open Settings (name, accent color, covers). `n` works too |
 | `q` | Quit |
 
 ## Configuration
 
 Watchlist and settings are stored in `$XDG_CONFIG_HOME/ani-tui/watchlist.json` (defaults to `~/.config/ani-tui/watchlist.json`). Cached covers and episode metadata are stored in `$XDG_CACHE_HOME/ani-tui` (defaults to `~/.cache/ani-tui`).
+
+Settings that can be changed in that file:
+
+| Key | Default | Meaning |
+| :--- | :--- | :--- |
+| `app_name` | `SCHERMITZ` | Name in the top-left banner (`<NAME>'S ANI TUI`); max 14 chars, auto-truncated to avoid the status box. Edit in Settings |
+| `accent` | `#FFFFFF` | Accent color for banner, selection and active highlights. Any `#RRGGBB`; pick from presets or type hex in Settings |
+| `covers` | `true` | Show cover art in the details pane |
+| `quality` | `best` | Last selected stream quality (set from the play dialog) |
+| `player_mode` | `TERM` on kitty, `WINDOW` elsewhere | Last selected playback mode (set from the play dialog) |
+
+Settings screen (`s`) edits name, accent and covers without touching the JSON.
+The accent picker is a Photoshop-style grid (12 hues x 5 shades plus grayscale)
+with a custom `#RRGGBB` option. It uses the same dark theme; the accent only
+recolors highlights, not the layout. Quality and player mode stay in the play
+dialog so there is only one place to set them.
+
+On terminals without Kitty graphics, covers are rendered with `chafa` in 256 colors
+(half-block symbols, full-color ANSI). If the terminal only has 8/16 colors, chafa
+drops to that palette; the monochrome block fallback is still used when `chafa`
+is missing.
