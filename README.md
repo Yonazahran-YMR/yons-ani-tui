@@ -91,7 +91,7 @@ Settings that can be changed in that file:
 | `accent` | `#FFFFFF` | Accent color for banner, selection and active highlights. Any `#RRGGBB`; pick from presets or type hex in Settings |
 | `covers` | `true` | Show cover art in the details pane |
 | `subtitle_lang` | `eng` | `eng` (embedded English), `ind` (Indonesian auto, mpv only), `off` |
-| `sub_delay` | `0.0` | Subtitle delay in seconds (`j`/`J` in mpv also works) |
+| `sub_delay` | `0.0` | Default subtitle delay in seconds |
 | `quality` | `best` | Last selected stream quality (set from the play dialog) |
 | `player_mode` | `TERM` on kitty, `WINDOW` elsewhere | Last selected playback mode (set from the play dialog) |
 
@@ -108,6 +108,11 @@ Choosing `ind` makes ani-tui search Indonesian subtitles on OpenSubtitles, cache
 them under `~/.cache/ani-tui/subs/<anime-id>/<episode>.id.srt`, and attach them to
 mpv. If nothing matches, playback falls back to English. This works only with mpv
 (WINDOW/TERM/FULL modes); VLC and flatpak-mpv are not hooked yet.
+
+If the Indonesian subtitle is out of sync, press `z` / `Z` in mpv to adjust the
+delay by 0.1s. The value is saved automatically per anime, so the next episode
+starts with the same sync. The `Delay` setting is the global default for titles
+that have no saved adjustment.
 
 The lookup uses OpenSubtitles' legacy public endpoint (no API key, no account).
 It is unofficial and can rate-limit or change; subtitles are fetched at runtime and

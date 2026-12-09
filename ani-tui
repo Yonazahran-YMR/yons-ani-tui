@@ -500,7 +500,49 @@ def resolve_id_subtitle(meta, title, ep):
     return _download_id_sub(row, meta, ep)
 
 
-_SUB_SELECT_LUA = """local function pick()
+_SUB_SELECT_LUA = r"""local subkey = os.getenv("ANI_TUI_SUB_KEY")
+local delayfile = os.getenv("ANI_TUI_SUB_DELAY_FILE")
+local ready = false
+
+local function read_saved()
+  if not subkey or not delayfile then return nil end
+  local f = io.open(delayfile, "r")
+  if not f then return nil end
+  for line in f:lines() do
+    local k, v = line:match("^([^%s]+)\t(.+)$")
+    if k == subkey then f:close(); return tonumber(v) end
+  end
+  f:close()
+  return nil
+end
+
+local function save_delay(v)
+  if not subkey or not delayfile or not v then return end
+  local lines, found = {}, false
+  local f = io.open(delayfile, "r")
+  if f then
+    for line in f:lines() do
+      local k = line:match("^([^%s]+)\t")
+      if k == subkey then
+        lines[#lines+1] = subkey .. "\t" .. string.format("%.2f", v)
+        found = true
+      else
+        lines[#lines+1] = line
+      end
+    end
+    f:close()
+  end
+  if not found then
+    lines[#lines+1] = subkey .. "\t" .. string.format("%.2f", v)
+  end
+  local out = io.open(delayfile, "w")
+  if out then
+    out:write(table.concat(lines, "\n") .. "\n")
+    out:close()
+  end
+end
+
+local function pick()
   local tracks = mp.get_property_native("track-list") or {}
   for _, t in ipairs(tracks) do
     if t.type == "sub" and t.external then
@@ -512,7 +554,17 @@ _SUB_SELECT_LUA = """local function pick()
     end
   end
 end
-mp.register_event("file-loaded", pick)
+
+mp.register_event("file-loaded", function()
+  local d = read_saved()
+  if d then mp.set_property_number("sub-delay", d) end
+  ready = true
+  pick()
+end)
+
+mp.observe_property("sub-delay", "number", function(_, v)
+  if ready and v then save_delay(v) end
+end)
 """
 
 
@@ -533,6 +585,20 @@ def _sub_select_script():
         return path
     except Exception:
         return None
+
+
+def _sub_key(meta):
+    meta = meta or {}
+    if meta.get("id"):
+        return "id:" + str(meta["id"])
+    return "title:" + _norm_title(meta.get("title") or "")
+
+
+def sub_delay_env(meta):
+    return {
+        "ANI_TUI_SUB_KEY": _sub_key(meta),
+        "ANI_TUI_SUB_DELAY_FILE": os.path.join(CACHE_DIR, "sub_delays.tsv"),
+    }
 
 
 def subtitle_args_for_mpv(meta, title, ep):
@@ -578,10 +644,14 @@ def mpv_wrapper(argv):
         os.execv(real, [real] + argv)
     title = _media_title_from_args(argv)
     ep = _extract_ep_no(argv)
-    args = subtitle_args_for_mpv(_read_current_meta(), title, ep) if title else []
+    meta = _read_current_meta()
+    args = subtitle_args_for_mpv(meta, title, ep) if title else []
     if os.environ.get("ANI_TUI_SUB_DEBUG"):
         sys.stderr.write(f"[ani-tui] subtitle args: {args}\n")
-    os.execv(real, [real] + args + list(argv))
+    env = os.environ.copy()
+    if args:
+        env.update(sub_delay_env(meta))
+    os.execve(real, [real] + args + list(argv), env)
     return 0
 
 
@@ -2116,7 +2186,7 @@ def run_mpv_term(mpv_args):
     # Clear screen & kitty graphics, hide cursor
     sys.stdout.write("\x1b_Ga=d,d=A\x1b\\\x1b[2J\x1b[H\x1b[?25l")
 
-    left_bar = " [Space] Pause  [←/→] Seek ±5s  [↑/↓] ±60s  [9/0] Vol  [m] Mute  [v] Subs  [o] OSD  [q] Menu "
+    left_bar = " [Space] Pause  [←/→] Seek ±5s  [↑/↓] ±60s  [9/0] Vol  [m] Mute  [v] Subs  [z/Z] Sync  [q] Menu "
     if len(left_bar) + 20 > cols:
         left_bar = " [Space] Pause  [←/→] Seek  [9/0] Vol  [m] Mute  [v] Subs  [q] Menu "
     ep_label = _extract_ep_label(mpv_args)
@@ -2175,7 +2245,10 @@ def run_mpv_term(mpv_args):
     sub_args = subtitle_args_for_mpv(_read_current_meta(), _media_title_from_args(mpv_args), ep_no)
     stop_evt = threading.Event()
     playback_state = {"pos": None, "dur": None}
-    proc = subprocess.Popen(["mpv"] + vo_args + extra_args + sub_args + list(mpv_args))
+    child_env = os.environ.copy()
+    if sub_args:
+        child_env.update(sub_delay_env(_read_current_meta()))
+    proc = subprocess.Popen(["mpv"] + vo_args + extra_args + sub_args + list(mpv_args), env=child_env)
 
     if _is_kitty_term():
         def _poll_bar():
