@@ -124,6 +124,87 @@ def max_name_len(max_x):
     return max(3, min(14, (avail - base) // 4))
 
 
+def parse_hex(text):
+    t = (text or "").strip().lstrip("#")
+    if len(t) == 3:
+        t = "".join(ch * 2 for ch in t)
+    if len(t) != 6:
+        return None
+    try:
+        int(t, 16)
+    except ValueError:
+        return None
+    return "#" + t.upper()
+
+
+def _hex_rgb(hexv):
+    h = (hexv or "").lstrip("#")
+    try:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except (ValueError, IndexError):
+        return 255, 255, 255
+
+
+def _build_xterm_rgb():
+    cols = [
+        (0, 0, 0), (128, 0, 0), (0, 128, 0), (128, 128, 0),
+        (0, 0, 128), (128, 0, 128), (0, 128, 128), (192, 192, 192),
+        (128, 128, 128), (255, 0, 0), (0, 255, 0), (255, 255, 0),
+        (0, 0, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+    ]
+    steps = [0, 95, 135, 175, 215, 255]
+    for r in steps:
+        for g in steps:
+            for b in steps:
+                cols.append((r, g, b))
+    for i in range(24):
+        v = 8 + i * 10
+        cols.append((v, v, v))
+    return cols
+
+
+_XTERM_RGB = _build_xterm_rgb()
+
+
+def nearest_color(hexv):
+    r, g, b = _hex_rgb(hexv)
+    if not curses.has_colors():
+        return 0
+    limit = 256 if curses.COLORS >= 256 else max(8, curses.COLORS)
+    best, best_d = 0, None
+    for i in range(min(limit, 256)):
+        pr, pg, pb = _XTERM_RGB[i]
+        d = (pr - r) ** 2 + (pg - g) ** 2 + (pb - b) ** 2
+        if best_d is None or d < best_d:
+            best, best_d = i, d
+    return best
+
+
+def apply_accent(hexv):
+    if not curses.has_colors():
+        return
+    hexv = parse_hex(hexv) or DEFAULT_ACCENT
+    idx = nearest_color(hexv)
+    r, g, b = _hex_rgb(hexv)
+    lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    fg = curses.COLOR_BLACK if lum > 0.5 else curses.COLOR_WHITE
+    try:
+        curses.init_pair(20, fg, idx)
+        curses.init_pair(21, idx, -1)
+    except curses.error:
+        pass
+
+
+def init_palette_pairs():
+    if not curses.has_colors():
+        return
+    for i, (_, hexv) in enumerate(ACCENT_PRESETS):
+        try:
+            curses.init_pair(31 + i, nearest_color(hexv), -1)
+        except curses.error:
+            pass
+
+
 TABS = ["ALL", "RECENT"]
 
 MODES = [
@@ -134,6 +215,20 @@ MODES = [
 
 QUALITIES = ["best", "1080p", "720p", "480p", "360p"]
 PLAYER_MODES = ["TERM", "FULL", "WINDOW"]
+
+DEFAULT_ACCENT = "#FFFFFF"
+ACCENT_PRESETS = [
+    ("Mint", "#7FE3B8"),
+    ("Sky", "#6FA8E3"),
+    ("Lavender", "#B8A6F0"),
+    ("Rose", "#E88FA6"),
+    ("Amber", "#E3B87F"),
+    ("Lime", "#A6E37F"),
+    ("Coral", "#E38F7F"),
+    ("Teal", "#6FD6D6"),
+    ("Yellow", "#E3D66F"),
+    ("White", "#E6EDF5"),
+]
 
 DEFAULT_WATCHLIST = [
     {"title": "Sousou no Frieren", "query": "Sousou no Frieren", "mode": "ani", "note": "", "meta": None},
@@ -205,6 +300,8 @@ def load_watchlist():
             data.setdefault("quality", "best")
             data.setdefault("player_mode", "TERM" if _is_kitty_term() else "WINDOW")
             data.setdefault("app_name", "SCHERMITZ")
+            data.setdefault("accent", DEFAULT_ACCENT)
+            data.setdefault("covers", True)
             sort_items(data)
             return data
         except Exception:
@@ -215,6 +312,8 @@ def load_watchlist():
         "quality": "best",
         "player_mode": "TERM" if _is_kitty_term() else "WINDOW",
         "app_name": "SCHERMITZ",
+        "accent": DEFAULT_ACCENT,
+        "covers": True,
     }
     sort_items(data)
     save_watchlist(data)
@@ -333,27 +432,174 @@ def prompt_input(stdscr, y, x, width, label, initial="", maxlen=None):
         stdscr.timeout(150)
 
 
-def rename_app(stdscr, data, state):
-    max_y, max_x = stdscr.getmaxyx()
-    limit = max_name_len(max_x)
-    current = (data.get("app_name") or "").strip()
-    name = prompt_input(
-        stdscr,
-        max_y - 2,
-        2,
-        min(max_x - 4, 90),
-        f"Name (max {limit})",
-        "",
-        maxlen=limit,
-    )
-    if name is None:
-        return
-    name = name.strip().upper()
-    if not name:
-        return
-    data["app_name"] = name
-    save_watchlist(data)
-    state["msg"] = f"Banner name: {name}"
+SETTINGS_ROWS = [
+    ("section", "GENERAL"),
+    ("name", "Name"),
+    ("accent", "Accent"),
+    ("section", "PLAYBACK"),
+    ("quality", "Quality"),
+    ("player", "Player"),
+    ("section", "APPEARANCE"),
+    ("covers", "Covers"),
+]
+
+
+def color_screen(stdscr, current):
+    stdscr.clear()
+    options = ACCENT_PRESETS + [("Custom hex…", None)]
+    cols = 2
+    sel = 0
+    cur = parse_hex(current)
+    for i, (_, hexv) in enumerate(options):
+        if hexv and cur == hexv:
+            sel = i
+            break
+    while True:
+        max_y, max_x = stdscr.getmaxyx()
+        stdscr.erase()
+        w = max(48, min(max_x - 4, 62))
+        rows = (len(options) + cols - 1) // cols
+        h = min(max_y - 2, rows * 2 + 4)
+        x = max(1, (max_x - w) // 2)
+        y = max(1, (max_y - h) // 2)
+        draw_box(stdscr, y, x, h, w, "ACCENT COLOR", highlight=True)
+        colw = (w - 4) // cols
+        for i, (label, hexv) in enumerate(options):
+            r, c = divmod(i, cols)
+            row = y + 2 + r * 2
+            cx = x + 2 + c * colw
+            if row >= y + h - 2 or cx + colw > x + w - 2:
+                continue
+            active = i == sel
+            attr = (curses.color_pair(20) | curses.A_BOLD) if active else curses.A_NORMAL
+            safe_addstr(stdscr, row, cx, " " * (colw - 1), attr)
+            marker = "▶ " if active else "  "
+            if hexv:
+                safe_addstr(stdscr, row, cx, marker + "[", attr)
+                safe_addstr(stdscr, row, cx + 3, "██", curses.color_pair(31 + i))
+                safe_addstr(stdscr, row, cx + 5, "] " + f"{label:<9} {hexv}", attr)
+            else:
+                safe_addstr(stdscr, row, cx, marker + label, attr)
+        hint = " [↑/↓/←/→] Move   [Enter] Apply   [Esc] Back "
+        safe_addstr(stdscr, y + h - 2, x + 2, hint[: w - 4], curses.A_REVERSE)
+        stdscr.refresh()
+        ch = stdscr.getch()
+        if ch in (27, ord("q"), ord("b")):
+            return None
+        if ch in (curses.KEY_UP, ord("k")):
+            sel = (sel - cols) % len(options)
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            sel = (sel + cols) % len(options)
+        elif ch in (curses.KEY_LEFT, ord("h")):
+            sel = (sel - 1) % len(options)
+        elif ch in (curses.KEY_RIGHT, ord("l")):
+            sel = (sel + 1) % len(options)
+        elif ch in (10, 13, curses.KEY_ENTER):
+            label, hexv = options[sel]
+            if hexv:
+                return hexv
+            text = prompt_input(
+                stdscr, max_y - 2, 2, min(max_x - 4, 60),
+                "Hex (#RRGGBB)", "",
+            )
+            picked = parse_hex(text) if text else None
+            if picked:
+                return picked
+
+
+def settings_screen(stdscr, data, state):
+    clear_ansi_cover(state)
+    state["ansi_sig"] = None
+    state["last_img_state"] = None
+    stdscr.clear()
+    keys = [kind for kind, label in SETTINGS_ROWS if kind != "section"]
+    sel = 0
+    while True:
+        max_y, max_x = stdscr.getmaxyx()
+        stdscr.erase()
+        w = max(40, min(max_x - 4, 78))
+        h = min(max_y - 2, 13)
+        x = max(1, (max_x - w) // 2)
+        y = max(1, (max_y - h) // 2)
+        draw_box(stdscr, y, x, h, w, "SETTINGS", highlight=True)
+        current = keys[sel]
+        row = y + 2
+        for kind, label in SETTINGS_ROWS:
+            if row >= y + h - 2:
+                break
+            if kind == "section":
+                safe_addstr(stdscr, row, x + 3, label, curses.A_DIM | curses.A_BOLD)
+                row += 1
+                continue
+            active = kind == current
+            attr = (curses.color_pair(20) | curses.A_BOLD) if active else curses.A_NORMAL
+            safe_addstr(stdscr, row, x + 2, " " * (w - 4), attr)
+            safe_addstr(stdscr, row, x + 3, ("▶ " if active else "  ") + f"{label:<10}", attr)
+            vx = x + 17
+            if kind == "name":
+                safe_addstr(stdscr, row, vx, str(data.get("app_name") or "SCHERMITZ")[: w - 20], attr)
+            elif kind == "accent":
+                safe_addstr(stdscr, row, vx, "██", curses.color_pair(21))
+                safe_addstr(stdscr, row, vx + 2, " " + (data.get("accent") or DEFAULT_ACCENT), attr)
+            elif kind == "quality":
+                safe_addstr(stdscr, row, vx, str(data.get("quality") or "best")[: w - 20], attr)
+            elif kind == "player":
+                pm = data.get("player_mode") or "WINDOW"
+                lbl = {
+                    "TERM": "TERM (in-terminal)",
+                    "FULL": "FULL (in-terminal)",
+                    "WINDOW": "WINDOW (external mpv)",
+                }.get(pm, pm)
+                safe_addstr(stdscr, row, vx, lbl[: w - 20], attr)
+            elif kind == "covers":
+                safe_addstr(stdscr, row, vx, "ON" if data.get("covers", True) else "OFF", attr)
+            row += 1
+        hint = " [↑/↓] Move   [Enter] Change   [←/→] Adjust   [Esc] Back "
+        safe_addstr(stdscr, y + h - 2, x + 2, hint[: w - 4], curses.A_REVERSE)
+        stdscr.refresh()
+        ch = stdscr.getch()
+        if ch in (27, ord("q"), ord("b")):
+            return
+        if ch in (curses.KEY_UP, ord("k")):
+            sel = (sel - 1) % len(keys)
+            continue
+        if ch in (curses.KEY_DOWN, ord("j")):
+            sel = (sel + 1) % len(keys)
+            continue
+        if ch not in (10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT):
+            continue
+        if current == "name":
+            if ch in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                continue
+            limit = max_name_len(max_x)
+            name = prompt_input(
+                stdscr, max_y - 2, 2, min(max_x - 4, 90),
+                f"Name (max {limit})", "", maxlen=limit,
+            )
+            if name and name.strip():
+                data["app_name"] = name.strip().upper()
+                save_watchlist(data)
+        elif current == "accent":
+            if ch in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                continue
+            picked = color_screen(stdscr, data.get("accent") or DEFAULT_ACCENT)
+            if picked:
+                data["accent"] = picked
+                apply_accent(picked)
+                save_watchlist(data)
+        elif current == "quality":
+            step = -1 if ch == curses.KEY_LEFT else 1
+            idx = QUALITIES.index(data["quality"]) if data.get("quality") in QUALITIES else 0
+            data["quality"] = QUALITIES[(idx + step) % len(QUALITIES)]
+            save_watchlist(data)
+        elif current == "player":
+            step = -1 if ch == curses.KEY_LEFT else 1
+            idx = PLAYER_MODES.index(data["player_mode"]) if data.get("player_mode") in PLAYER_MODES else PLAYER_MODES.index("WINDOW")
+            data["player_mode"] = PLAYER_MODES[(idx + step) % len(PLAYER_MODES)]
+            save_watchlist(data)
+        elif current == "covers":
+            data["covers"] = not bool(data.get("covers", True))
+            save_watchlist(data)
 
 
 def http_post_json(url, payload, timeout=5):
@@ -741,13 +987,14 @@ def emit_ansi_cover(stdscr, state, cover):
             chunks.append(f"\x1b[{y + i + 1};{x + 1}H" + line)
     if chunks:
         try:
-            cy, cx = stdscr.getyx()
+            cy, cx = curses.getsyx()
             max_h, max_w = stdscr.getmaxyx()
             if cy >= max_h - 1 and cx >= max_w - 1:
                 cx = max(0, max_w - 2)
             chunks.append(f"\x1b[{cy + 1};{cx + 1}H")
             sys.stdout.write("".join(chunks))
             sys.stdout.flush()
+            curses.setsyx(cy, cx)
         except Exception:
             pass
     state["ansi_rect"] = cur
@@ -766,6 +1013,7 @@ def clear_ansi_cover(state):
         chunks.append(f"\x1b[{cy + 1};{cx + 1}H")
         sys.stdout.write("".join(chunks))
         sys.stdout.flush()
+        curses.setsyx(cy, cx)
     except Exception:
         pass
 
@@ -1522,7 +1770,7 @@ def run_action(stdscr, mode, item, data, quality="best", player_mode="TERM"):
         stdscr.refresh()
 
 
-def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading=False):
+def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading=False, show_covers=True):
     """Draw the right-hand DETAILS pane and return (kitty_img, ansi_cover, max_syn_scroll, kitty_titles)."""
     draw_box(stdscr, win_y, win_x, win_h, win_w, "DETAILS", highlight=False)
     inner_x = win_x + 2
@@ -1542,9 +1790,11 @@ def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading
     ansi_cover = None
     cover_path = cover_path_for(meta) if meta else None
     has_cover_file = bool(cover_path and os.path.exists(cover_path) and os.path.getsize(cover_path) > 0)
-    use_kitty = supports_kitty_graphics() and has_cover_file and which("chafa")
+    use_kitty = show_covers and supports_kitty_graphics() and has_cover_file and which("chafa")
 
-    if use_kitty:
+    if not show_covers:
+        actual_cover_h = 0
+    elif use_kitty:
         # Reserve blank space for Kitty graphics overlay
         for i in range(cover_h):
             yy = y + i
@@ -1587,7 +1837,7 @@ def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading
                         safe_addstr(stdscr, yy, inner_x, "|" + " " * (cover_w - 2) + "|", curses.A_DIM)
                 actual_cover_h = ph_h
 
-    info_x = inner_x + cover_w + 3
+    info_x = inner_x + (cover_w + 3 if show_covers else 0)
     info_w = max(10, inner_w - (cover_w + 3))
     iy = y
     kitty_titles = []
@@ -1709,7 +1959,7 @@ def pick_mode(stdscr, item, data):
             marker = "▶" if selected else " "
             rec = " (recommended)" if name == rec_mode else ""
             line = f" {marker} {short:<7}  {desc}{rec}"
-            attr = curses.color_pair(1) | curses.A_BOLD if selected else curses.A_NORMAL
+            attr = curses.color_pair(20) | curses.A_BOLD if selected else curses.A_NORMAL
             safe_addstr(stdscr, y + 3 + i, x + 2, " " * (w - 4), attr)
             safe_addstr(stdscr, y + 3 + i, x + 2, line[:w - 4], attr)
 
@@ -1733,7 +1983,7 @@ def pick_mode(stdscr, item, data):
         safe_addstr(stdscr, y + h - 2, x + 2, "Enter: play   ↑/↓: mode   ←/→: quality   s: player   Esc: back"[:w - 4], curses.A_DIM)
         stdscr.refresh()
         ch = stdscr.getch()
-        if ch in (27, ord("q")):
+        if ch in (27, ord("q"), ord("b")):
             return None, quality, player_mode
         if ch in (curses.KEY_UP, ord("k")):
             idx = (idx - 1) % len(MODES)
@@ -1818,7 +2068,10 @@ def get_visible_items(state):
 
 
 def draw(stdscr, state):
-    stdscr.erase()
+    if state.pop("force_redraw", False):
+        stdscr.clear()
+    else:
+        stdscr.erase()
     max_y, max_x = stdscr.getmaxyx()
     if max_y < 20 or max_x < 78:
         clear_kitty_images()
@@ -1831,7 +2084,7 @@ def draw(stdscr, state):
     show_status, sx, avail = status_geometry(max_x)
     app_name = (state["data"].get("app_name") or "").strip()
     for idx, line in enumerate(fit_banner(app_name, avail)):
-        safe_addstr(stdscr, 1 + idx, 2, line[: max(10, avail)], curses.A_BOLD)
+        safe_addstr(stdscr, 1 + idx, 2, line[: max(10, avail)], curses.color_pair(21) | curses.A_BOLD)
 
     status_w = 35
     if show_status:
@@ -1853,7 +2106,7 @@ def draw(stdscr, state):
     for i, t in enumerate(TABS):
         label = f" {t} "
         if i == state["tab_idx"]:
-            safe_addstr(stdscr, tab_y, cur_x, f"[{label}]", curses.color_pair(1) | curses.A_BOLD)
+            safe_addstr(stdscr, tab_y, cur_x, f"[{label}]", curses.color_pair(20) | curses.A_BOLD)
         else:
             safe_addstr(stdscr, tab_y, cur_x, f" {label} ", curses.A_DIM)
         cur_x += len(label) + 3
@@ -1905,13 +2158,14 @@ def draw(stdscr, state):
             avail = left_w - 4
             prefix = "▶ " if is_sel else "  "
             label = f"{prefix}{t:<{avail}}"[:avail]
-            attr = curses.color_pair(1) | curses.A_BOLD if is_sel else curses.A_NORMAL
+            attr = curses.color_pair(20) | curses.A_BOLD if is_sel else curses.A_NORMAL
             safe_addstr(stdscr, list_y + 1 + i, 3, " " * (left_w - 2), attr)
             safe_addstr(stdscr, list_y + 1 + i, 4, label, attr)
 
     loading = bool(state.get("loading_key")) and cur and ((cur.get("query") or cur.get("title") or "").strip().lower() == state.get("loading_key"))
     desired_img, ansi_cover, max_syn_scroll, kitty_titles = draw_details(
-        stdscr, top_y, right_x, right_h, right_w, cur, syn_scroll=state["syn_scroll"], loading=loading
+        stdscr, top_y, right_x, right_h, right_w, cur, syn_scroll=state["syn_scroll"], loading=loading,
+        show_covers=state["data"].get("covers", True),
     )
     state["max_syn_scroll"] = max_syn_scroll
     if state["syn_scroll"] > max_syn_scroll:
@@ -1925,13 +2179,15 @@ def draw(stdscr, state):
         footer = f" Filter: {state['input_buf']}_   [ENTER: Lock | ESC: Clear] "
         hint = ""
     else:
-        footer = " [↑/↓] Nav  [J/K] Scroll  [←/→] Tab  [Enter] Play  [a] Add  [e] Edit  [d] Del  [i] Info  [/] Filter  [q] Quit "
-        hint = " [n] Name "
+        full = " [↑/↓] Nav  [J/K] Scroll  [←/→] Tab  [Enter] Play  [a] Add  [e] Edit  [d] Del  [i] Info  [/] Filter  [q] Quit "
+        compact = " [↑/↓] Nav  [Enter] Play  [a] Add  [/] Filter  [q] Quit "
+        hint = " [s] Settings "
+        footer = full if max_x >= len(full) + len(hint) + 6 else compact
     safe_addstr(stdscr, max_y - 1, 2, " " * (max_x - 4), curses.A_REVERSE)
     if hint:
         hint_x = max(4, max_x - len(hint) - 2)
         safe_addstr(stdscr, max_y - 1, 2, footer[: max(0, hint_x - 3)], curses.A_REVERSE)
-        safe_addstr(stdscr, max_y - 1, hint_x, hint, curses.A_REVERSE | curses.A_BOLD)
+        safe_addstr(stdscr, max_y - 1, hint_x, hint, curses.color_pair(20) | curses.A_BOLD)
     else:
         safe_addstr(stdscr, max_y - 1, 2, footer[:max_x - 4], curses.A_REVERSE)
     stdscr.refresh()
@@ -1966,6 +2222,7 @@ def add_anime(stdscr, data, state):
     max_y, max_x = stdscr.getmaxyx()
     state["last_img_state"] = None
     state["ansi_sig"] = None
+    state["force_redraw"] = True
     q = prompt_input(stdscr, max_y - 2, 2, min(max_x - 4, 90), "Add anime")
     if not q:
         return
@@ -2009,6 +2266,8 @@ def main(stdscr):
     stdscr.timeout(150)
 
     data = load_watchlist()
+    apply_accent(data.get("accent") or DEFAULT_ACCENT)
+    init_palette_pairs()
     state = {
         "data": data,
         "tab_idx": 0,
@@ -2119,6 +2378,7 @@ def main(stdscr):
                     max_y, max_x = stdscr.getmaxyx()
                     state["last_img_state"] = None
                     state["ansi_sig"] = None
+                    state["force_redraw"] = True
                     new_title = prompt_input(stdscr, max_y - 2, 2, min(max_x - 4, 90), "Title", cur.get("title", ""))
                     if new_title and new_title != cur.get("title"):
                         cur["title"] = new_title
@@ -2156,8 +2416,11 @@ def main(stdscr):
             elif ch == ord("/"):
                 state["input_mode"] = "search"
                 state["input_buf"] = state["search_query"]
-            elif ch == ord("n"):
-                rename_app(stdscr, data, state)
+            elif ch in (ord("s"), ord("n")):
+                settings_screen(stdscr, data, state)
+                state["last_img_state"] = None
+                state["ansi_sig"] = None
+                state["force_redraw"] = True
             elif ch in (10, 13, curses.KEY_ENTER):
                 if cur:
                     if not cur.get("meta"):
@@ -2169,13 +2432,14 @@ def main(stdscr):
                         run_action(stdscr, chosen, cur, data, quality=qual, player_mode=pmode)
                     state["last_img_state"] = None
                     state["ansi_sig"] = None
+                    state["force_redraw"] = True
                 else:
                     add_anime(stdscr, data, state)
             elif ch == curses.KEY_RESIZE:
                 state["last_img_state"] = None
                 state["ansi_rect"] = None
                 state["ansi_sig"] = None
-                stdscr.clear()
+                state["force_redraw"] = True
             else:
                 if not state.get("loading_key"):
                     state["msg"] = ""

@@ -71,7 +71,7 @@ ani-tui
 | `d` | Delete selected entry |
 | `i` | Fetch/refresh AniList info |
 | `/` | Filter watchlist |
-| `n` | Rename the banner (max length follows terminal width, hard cap 14) |
+| `s` | Open Settings (name, accent color, quality, player, covers). `n` works too |
 | `q` | Quit |
 
 ## Configuration
@@ -82,9 +82,14 @@ Settings that can be changed in that file:
 
 | Key | Default | Meaning |
 | :--- | :--- | :--- |
-| `app_name` | `SCHERMITZ` | Name in the top-left banner (`<NAME>'S ANI TUI`); max 14 chars, auto-truncated to avoid the status box. Also editable in-app with `n` |
+| `app_name` | `SCHERMITZ` | Name in the top-left banner (`<NAME>'S ANI TUI`); max 14 chars, auto-truncated to avoid the status box. Edit in Settings |
+| `accent` | `#FFFFFF` | Accent color for banner, selection and active highlights. Any `#RRGGBB`; pick from presets or type hex in Settings |
+| `covers` | `true` | Show cover art in the details pane |
 | `quality` | `best` | Last selected stream quality |
 | `player_mode` | `TERM` on kitty, `WINDOW` elsewhere | Last selected playback mode |
+
+Settings screen (`s`) edits all of the above without touching the JSON. It uses
+the same dark theme; the accent only recolors highlights, not the layout.
 
 On terminals without Kitty graphics, covers are rendered with `chafa` in 256 colors
 (half-block symbols, full-color ANSI). If the terminal only has 8/16 colors, chafa
