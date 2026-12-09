@@ -1,0 +1,2 @@
+# Optional: enables 2x regular-font titles in fzf preview panes (Kitty)
+Pillow>=10.0.0

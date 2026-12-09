@@ -1,0 +1,78 @@
+# ani-tui
+
+A terminal UI for managing your anime watchlist, browsing metadata & covers, and streaming episodes via [`ani-cli`](https://github.com/pystardust/ani-cli) or [`toru`](https://github.com/sweetbbak/toru) + `mpv`.
+
+## Features
+
+- **Watchlist & Recent tabs** (`ALL` / `RECENT`) with live search/filtering (`/`)
+- **AniList metadata & cover art** with scrollable synopsis (`J`/`K` or `PgUp`/`PgDn`)
+- **High-res Kitty graphics** support (cover art, 2× titles via `OSC 66`, and in-terminal `mpv --vo=kitty` playback with a bottom progress bar)
+- **Rich `fzf` previews** for anime and episode selection (cover art, episode overview, air date, rating, and synopsis)
+- **Fallback support** on non-Kitty Linux/macOS terminals (`chafa --format=symbols` covers and `WINDOW` `mpv` playback)
+
+## Requirements
+
+### System dependencies
+- **Required**: `python3`, `ani-cli` (and/or `toru`), `mpv`, `fzf`
+- **Recommended**: `kitty` (for high-res covers, 2× titles, and in-terminal video), `chafa`, `Pillow`
+
+#### Arch Linux
+```bash
+sudo pacman -S python python-pillow mpv fzf chafa kitty
+```
+*(Install `ani-cli` and/or `toru` from the AUR.)*
+
+#### Fedora
+```bash
+sudo dnf install python3 python3-pillow mpv fzf chafa kitty
+```
+*(Enable RPM Fusion if `mpv` is not in your default repos, and install `ani-cli` from Copr/source.)*
+
+#### Ubuntu / Debian
+```bash
+sudo apt install python3 python3-pil mpv fzf chafa kitty
+```
+*(Install `ani-cli` from its GitHub repository.)*
+
+#### macOS (Homebrew)
+```bash
+brew install python mpv fzf chafa ani-cli
+brew install --cask kitty
+pip3 install -r requirements.txt
+```
+
+## Installation
+
+```bash
+git clone https://github.com/Yonazahran-YMR/yons-ani-tui.git
+cd yons-ani-tui
+./install.sh
+```
+
+Or manually:
+```bash
+install -Dm755 ani-tui ~/.local/bin/ani-tui
+```
+Make sure `~/.local/bin` is in your `PATH`, then run:
+```bash
+ani-tui
+```
+
+## Keybindings
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` or `j` / `k` | Navigate watchlist |
+| `J` / `K` or `PgUp` / `PgDn` | Scroll synopsis |
+| `←` / `→` or `Tab` | Switch `ALL` / `RECENT` tab |
+| `Enter` | Play selected anime (choose `SUB` / `DUB` / `TORRENT`, quality, and player mode) |
+| `a` | Add anime to watchlist |
+| `e` | Edit selected entry |
+| `d` | Delete selected entry |
+| `i` | Fetch/refresh AniList info |
+| `/` | Filter watchlist |
+| `q` | Quit |
+
+## Configuration
+
+Watchlist and settings are stored in `$XDG_CONFIG_HOME/ani-tui/watchlist.json` (defaults to `~/.config/ani-tui/watchlist.json`). Cached covers and episode metadata are stored in `$XDG_CACHE_HOME/ani-tui` (defaults to `~/.cache/ani-tui`).

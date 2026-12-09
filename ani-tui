@@ -1,0 +1,1911 @@
+#!/usr/bin/env python3
+import curses
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ani-tui")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "ani-tui")
+COVER_DIR = os.path.join(CACHE_DIR, "covers")
+WATCHLIST_PATH = os.path.join(CONFIG_DIR, "watchlist.json")
+
+BANNER = [
+    "█▀▀ █▀▀ █ █ █▀▀ █▀█ █▀▄▀█ ▀█▀ ▀█▀ ▀▀█ ▀ █▀▀   █▀█ █▄ █ ▀█▀   ▀█▀ █ █ ▀█▀",
+    "▀▀█ █   █▀█ █▀▀ █▀▄ █ ▀ █  █   █  ▄▀    ▀▀█   █▀█ █ ▀█  █     █  █ █  █ ",
+    "▀▀▀ ▀▀▀ ▀ ▀ ▀▀▀ ▀ ▀ ▀   ▀ ▀▀▀  ▀  ▀▀▀   ▀▀▀   ▀ ▀ ▀  ▀ ▀▀▀    ▀  ▀▀▀ ▀▀▀",
+]
+
+TABS = ["ALL", "RECENT"]
+
+MODES = [
+    ("ani", "SUB", "Subbed stream (ani-cli)"),
+    ("anidub", "DUB", "English dub stream (ani-cli)"),
+    ("anitor", "TORRENT", "Torrent / Nyaa (toru)"),
+]
+
+QUALITIES = ["best", "1080p", "720p", "480p", "360p"]
+PLAYER_MODES = ["TERM", "FULL", "WINDOW"]
+
+DEFAULT_WATCHLIST = [
+    {"title": "Sousou no Frieren", "query": "Sousou no Frieren", "mode": "ani", "note": "", "meta": None},
+    {"title": "One Piece", "query": "One Piece", "mode": "ani", "note": "", "meta": None},
+    {"title": "Fullmetal Alchemist: Brotherhood", "query": "Fullmetal Alchemist: Brotherhood", "mode": "ani", "note": "", "meta": None},
+]
+
+_KITTY_CACHE = {}
+
+
+def ensure_dirs():
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    os.makedirs(COVER_DIR, exist_ok=True)
+
+
+def sort_items(data):
+    flat = []
+    for it in data.get("items", []):
+        children = it.pop("children", None) or []
+        it.pop("expanded", None)
+        it.setdefault("title", it.get("query", ""))
+        it.setdefault("query", it.get("title", ""))
+        it.setdefault("mode", "ani")
+        it.setdefault("note", "")
+        it.setdefault("meta", None)
+        flat.append(it)
+        for c in children:
+            c.setdefault("title", c.get("query", ""))
+            c.setdefault("query", c.get("title", ""))
+            c.setdefault("mode", "ani")
+            c.setdefault("note", "")
+            c.setdefault("meta", None)
+            flat.append(c)
+    flat.sort(key=lambda x: (x.get("title") or x.get("query") or "").strip().lower())
+    data["items"] = flat
+
+
+def load_watchlist():
+    ensure_dirs()
+    if os.path.exists(WATCHLIST_PATH):
+        try:
+            with open(WATCHLIST_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                data = {"items": data, "recent": []}
+            data.setdefault("items", [])
+            data.setdefault("recent", [])
+            data.setdefault("quality", "best")
+            data.setdefault("player_mode", "TERM" if _is_kitty_term() else "WINDOW")
+            sort_items(data)
+            return data
+        except Exception:
+            pass
+    data = {
+        "items": [dict(x) for x in DEFAULT_WATCHLIST],
+        "recent": [],
+        "quality": "best",
+        "player_mode": "TERM" if _is_kitty_term() else "WINDOW",
+    }
+    sort_items(data)
+    save_watchlist(data)
+    return data
+
+
+def save_watchlist(data):
+    ensure_dirs()
+    tmp = WATCHLIST_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, WATCHLIST_PATH)
+
+
+def mode_index(name):
+    for i, m in enumerate(MODES):
+        if m[0] == name:
+            return i
+    return 0
+
+
+def which(name):
+    return shutil.which(name)
+
+
+def safe_addstr(win, y, x, text, attr=0):
+    try:
+        h, w = win.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        if x < 0:
+            text = text[-x:]
+            x = 0
+        maxw = w - x - 1
+        if maxw <= 0:
+            return
+        win.addstr(y, x, str(text)[:maxw], attr)
+    except curses.error:
+        pass
+
+
+def draw_box(win, y, x, h, w, title="", highlight=False):
+    if w < 4 or h < 3:
+        return
+    attr = curses.A_BOLD if highlight else curses.A_DIM
+    safe_addstr(win, y, x, "┌" + "─" * (w - 2) + "┐", attr)
+    for i in range(1, h - 1):
+        safe_addstr(win, y + i, x, "│" + " " * (w - 2) + "│", attr)
+    safe_addstr(win, y + h - 1, x, "└" + "─" * (w - 2) + "┘", attr)
+    if title:
+        t_attr = curses.A_BOLD if highlight else curses.A_DIM
+        safe_addstr(win, y, x + 2, f" {title} ", t_attr)
+
+
+def prompt_input(stdscr, y, x, width, label, initial=""):
+    clear_kitty_images()
+    curses.curs_set(1)
+    stdscr.timeout(-1)
+    buf = list(initial or "")
+    pos = len(buf)
+    scroll = 0
+    try:
+        while True:
+            field_w = max(10, width - len(label) - 4)
+            if pos < scroll:
+                scroll = pos
+            if pos > scroll + field_w - 1:
+                scroll = pos - (field_w - 1)
+            visible = "".join(buf[scroll:scroll + field_w])
+            line = f"{label}: {visible}"
+            safe_addstr(stdscr, y, x, " " * (width - 1), curses.A_REVERSE)
+            safe_addstr(stdscr, y, x, line[:width - 1], curses.A_REVERSE)
+            cur_x = x + len(label) + 2 + (pos - scroll)
+            try:
+                stdscr.move(y, min(cur_x, x + width - 2))
+            except curses.error:
+                pass
+            stdscr.refresh()
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            if isinstance(ch, str) and ch in ("\n", "\r"):
+                return "".join(buf).strip()
+            if ch in ("\x1b",) or ch == 27:
+                return None
+            if ch in (curses.KEY_BACKSPACE, "\x7f", "\b", 127):
+                if pos > 0:
+                    buf.pop(pos - 1)
+                    pos -= 1
+                continue
+            if ch == curses.KEY_DC:
+                if pos < len(buf):
+                    buf.pop(pos)
+                continue
+            if ch == curses.KEY_LEFT:
+                pos = max(0, pos - 1)
+                continue
+            if ch == curses.KEY_RIGHT:
+                pos = min(len(buf), pos + 1)
+                continue
+            if ch == curses.KEY_HOME:
+                pos = 0
+                continue
+            if ch == curses.KEY_END:
+                pos = len(buf)
+                continue
+            if isinstance(ch, str) and ch.isprintable():
+                buf.insert(pos, ch)
+                pos += 1
+    finally:
+        curses.curs_set(0)
+        stdscr.timeout(150)
+
+
+def http_post_json(url, payload, timeout=5):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": "ani-tui/1.0", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", errors="replace"))
+
+
+def http_get_json(url, timeout=5, accept="application/json"):
+    req = urllib.request.Request(url, headers={"User-Agent": "ani-tui/1.0", "Accept": accept})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", errors="replace"))
+
+
+def _save_ep_details(anilist_id, eps_raw):
+    if not anilist_id or not isinstance(eps_raw, dict):
+        return
+    path = os.path.join(CACHE_DIR, "ep_details.json")
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        cache = {}
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+        details = {}
+        for k, v in eps_raw.items():
+            if not str(k).isdigit() or not isinstance(v, dict):
+                continue
+            t = v.get("title") or {}
+            name = (t.get("en") or t.get("x-jat") or t.get("ja") or "").strip()
+            details[str(k)] = {
+                "title": name,
+                "airDate": v.get("airDate") or v.get("airdate") or "",
+                "runtime": v.get("runtime") or v.get("length") or "",
+                "rating": v.get("rating") or "",
+                "overview": (v.get("overview") or "").strip(),
+            }
+        cache[str(anilist_id)] = details
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def fetch_episode_titles(anilist_id):
+    if not anilist_id:
+        return {}
+    try:
+        data = http_get_json(f"https://api.ani.zip/mappings?anilist_id={anilist_id}", timeout=4)
+        eps = data.get("episodes") or {}
+        _save_ep_details(anilist_id, eps)
+        out = {}
+        for k, v in eps.items():
+            if not str(k).isdigit() or not isinstance(v, dict):
+                continue
+            t = v.get("title") or {}
+            name = (t.get("en") or t.get("x-jat") or t.get("ja") or "").strip()
+            if name:
+                out[str(k)] = name
+        return out
+    except Exception:
+        return {}
+
+
+def fetch_anilist_meta(query):
+    q = (query or "").strip()
+    if not q:
+        return None
+    gql = """
+    query($s:String){
+      Media(search:$s, type:ANIME){
+        id
+        title{romaji english native}
+        type
+        episodes
+        status
+        seasonYear
+        startDate{year month day}
+        endDate{year month day}
+        averageScore
+        genres
+        description(asHtml:false)
+        coverImage{large medium}
+        siteUrl
+      }
+    }
+    """
+    data = http_post_json("https://graphql.anilist.co", {"query": gql, "variables": {"s": q}}, timeout=5)
+    m = (data.get("data") or {}).get("Media")
+    if not m:
+        return None
+    t = m.get("title") or {}
+    title = t.get("romaji") or t.get("english") or t.get("native") or q
+
+    def fmt_date(d):
+        if not d or not d.get("year"):
+            return None
+        y, mo, da = d.get("year"), d.get("month"), d.get("day")
+        if y and mo and da:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+        if y and mo:
+            return f"{y:04d}-{mo:02d}"
+        return str(y)
+
+    sd, ed = fmt_date(m.get("startDate")), fmt_date(m.get("endDate"))
+    aired = f"{sd} to {ed}" if sd and ed and sd != ed else (sd or ed or (str(m.get("seasonYear")) if m.get("seasonYear") else ""))
+    desc = (m.get("description") or "").replace("<br>", "\n").replace("<br/>", "\n")
+    desc = re.sub(r"<[^>]+>", "", desc).strip()
+    status = (m.get("status") or "").replace("_", " ").title()
+    score = round(m.get("averageScore") / 10.0, 1) if m.get("averageScore") else None
+
+    return {
+        "source": "anilist",
+        "id": m.get("id"),
+        "title": title,
+        "title_english": t.get("english"),
+        "type": (m.get("type") or "").title(),
+        "episodes": m.get("episodes"),
+        "status": status,
+        "aired": aired,
+        "score": score,
+        "genres": m.get("genres") or [],
+        "synopsis": desc,
+        "image_url": ((m.get("coverImage") or {}).get("large") or (m.get("coverImage") or {}).get("medium")),
+        "url": m.get("siteUrl"),
+        "ep_titles": fetch_episode_titles(m.get("id")),
+        "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+def fetch_jikan_meta(query):
+    q = urllib.parse.quote((query or "").strip())
+    if not q:
+        return None
+    url = f"https://api.jikan.moe/v4/anime?q={q}&limit=1&sfw=true"
+    data = http_get_json(url, timeout=5)
+    items = data.get("data") or []
+    if not items:
+        return None
+    a = items[0]
+    aired_obj = a.get("aired") or {}
+    prop = aired_obj.get("prop") or {}
+    frm = prop.get("from") or {}
+    to = prop.get("to") or {}
+
+    def fmt(d):
+        if not d or not d.get("year"):
+            return None
+        y, mo, da = d.get("year"), d.get("month"), d.get("day")
+        if y and mo and da:
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+        if y and mo:
+            return f"{y:04d}-{mo:02d}"
+        return str(y)
+
+    aired = aired_obj.get("string") or ""
+    if not aired:
+        fs, ts = fmt(frm), fmt(to)
+        aired = f"{fs} to {ts}" if fs and ts else (fs or "")
+    images = a.get("images") or {}
+    jpg = images.get("jpg") or {}
+    image_url = jpg.get("large_image_url") or jpg.get("image_url")
+    return {
+        "source": "mal",
+        "id": a.get("mal_id"),
+        "title": a.get("title") or query,
+        "title_english": a.get("title_english"),
+        "type": a.get("type"),
+        "episodes": a.get("episodes"),
+        "status": a.get("status"),
+        "aired": aired,
+        "score": a.get("score"),
+        "genres": [g.get("name") for g in (a.get("genres") or []) if g.get("name")],
+        "synopsis": (a.get("synopsis") or "").strip(),
+        "image_url": image_url,
+        "url": a.get("url"),
+        "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+def fetch_kitsu_meta(query):
+    q = urllib.parse.quote((query or "").strip())
+    if not q:
+        return None
+    url = f"https://kitsu.io/api/edge/anime?filter%5Btext%5D={q}&page%5Blimit%5D=1"
+    data = http_get_json(url, timeout=5, accept="application/vnd.api+json")
+    items = data.get("data") or []
+    if not items:
+        return None
+    row = items[0]
+    attr = row.get("attributes") or {}
+    titles = attr.get("titles") or {}
+    title = attr.get("canonicalTitle") or titles.get("en_jp") or titles.get("en") or query
+    sd = attr.get("startDate") or ""
+    ed = attr.get("endDate") or ""
+    aired = f"{sd} to {ed}" if sd and ed and sd != ed else (sd or ed)
+    rating = attr.get("averageRating")
+    try:
+        score = round(float(rating) / 10.0, 1) if rating else None
+    except (TypeError, ValueError):
+        score = None
+    poster = attr.get("posterImage") or {}
+    image_url = poster.get("large") or poster.get("medium") or poster.get("original")
+    return {
+        "source": "kitsu",
+        "id": row.get("id"),
+        "title": title,
+        "title_english": titles.get("en") or titles.get("en_us"),
+        "type": (attr.get("subtype") or "Anime").upper(),
+        "episodes": attr.get("episodeCount"),
+        "status": (attr.get("status") or "").title(),
+        "aired": aired,
+        "score": score,
+        "genres": [],
+        "synopsis": (attr.get("synopsis") or "").strip(),
+        "image_url": image_url,
+        "url": f"https://kitsu.io/anime/{attr.get('slug') or row.get('id')}",
+        "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+
+
+def fetch_meta(query):
+    errs = []
+    for fn in (fetch_anilist_meta, fetch_jikan_meta, fetch_kitsu_meta):
+        try:
+            meta = fn(query)
+            if meta:
+                return meta, None
+        except Exception as e:
+            errs.append(e)
+    if errs:
+        return None, f"Network error: {errs[0].__class__.__name__}"
+    return None, "No match found."
+
+
+def cover_path_for(meta):
+    if not meta or not meta.get("id"):
+        return None
+    url = (meta.get("image_url") or "").lower()
+    ext = ".png" if ".png" in url else ".jpg"
+    src = meta.get("source", "anilist")
+    return os.path.join(COVER_DIR, f"{src}_{meta['id']}{ext}")
+
+
+def ensure_cover(meta):
+    path = cover_path_for(meta)
+    if not path or not meta.get("image_url"):
+        return None
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    try:
+        req = urllib.request.Request(meta["image_url"], headers={"User-Agent": "ani-tui/1.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = r.read()
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        return path
+    except Exception:
+        return None
+
+
+def supports_kitty_graphics():
+    if os.environ.get("KITTY_WINDOW_ID"):
+        return True
+    term = os.environ.get("TERM", "").lower()
+    prog = os.environ.get("TERM_PROGRAM", "").lower()
+    return ("kitty" in term) or (prog in ("kitty", "ghostty", "wezterm"))
+
+
+def clear_kitty_images():
+    if not supports_kitty_graphics():
+        return
+    try:
+        sys.stdout.buffer.write(b"\x1b_Ga=d,d=A,q=2\x1b\\")
+        sys.stdout.buffer.flush()
+    except Exception:
+        pass
+
+
+def get_kitty_cover_payload(path, w, h):
+    key = (path, w, h)
+    if key in _KITTY_CACHE:
+        return _KITTY_CACHE[key]
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0 or not which("chafa"):
+        return None
+    cmd = ["chafa", "--probe=off", "--format=kitty", "--animate=off", f"--size={w}x{h}", path]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+        if r.returncode == 0 and r.stdout:
+            payload = r.stdout.replace(b"\x1b[?25l", b"").replace(b"\x1b[?25h", b"").rstrip(b"\r\n")
+            payload = payload.replace(b"\x1b_Ga=T,", b"\x1b_Ga=T,C=1,", 1)
+            _KITTY_CACHE[key] = payload
+            return payload
+    except Exception:
+        return None
+    return None
+
+
+def draw_kitty_cover(y, x, path, w, h):
+    payload = get_kitty_cover_payload(path, w, h)
+    if not payload:
+        return False
+    try:
+        pos = f"\x1b[{y + 1};{x + 1}H".encode("ascii")
+        sys.stdout.buffer.write(b"\x1b7\x1b_Ga=d,d=A,q=2\x1b\\" + pos + payload + b"\x1b8")
+        sys.stdout.buffer.flush()
+        return True
+    except Exception:
+        return False
+
+
+def render_cover_lines(meta, w, h):
+    path = cover_path_for(meta)
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return []
+    if w < 8 or h < 4 or not which("chafa"):
+        return []
+    cmd = ["chafa", "--probe=off", f"--size={w}x{h}", "--format=symbols", "--colors=none", "--stretch", path]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+        if r.returncode == 0 and r.stdout:
+            text = r.stdout.decode("utf-8", errors="replace").splitlines()
+            return [line.rstrip("\n")[:w] for line in text[:h]]
+    except Exception:
+        return []
+    return []
+
+
+def recommend_mode(meta):
+    if not meta:
+        return "ani", "Recommended: SUB. Use TORRENT for Blu-rays/OVAs/movies."
+    t = (meta.get("type") or "").lower()
+    status = (meta.get("status") or "").lower()
+    episodes = meta.get("episodes")
+    if "not yet aired" in status:
+        return "anitor", "Not aired yet — TORRENT is the best bet."
+    if t in ("movie", "ova", "special", "ona", "music", "tv special") or episodes == 1:
+        return "anitor", "Recommended: TORRENT (best for movies/OVAs/specials)."
+    return "ani", "Recommended: SUB for TV series. DUB for English, TORRENT for Blu-ray/OVA."
+
+
+def canonicalize_item(item, fetch=True):
+    """Resolve title/metadata. Returns (changed, message). Safe to call from bg thread."""
+    query = (item.get("query") or item.get("title") or "").strip()
+    if not query:
+        return False, "Empty title."
+    meta = item.get("meta")
+    if fetch or not meta:
+        meta, err = fetch_meta(query)
+        if not meta:
+            return False, err or "No match found (kept your title)."
+    old = item.get("title", "")
+    new = meta.get("title") or old or query
+    item["meta"] = meta
+    item["title"] = new
+    item["query"] = new
+    try:
+        ensure_cover(meta)
+    except Exception:
+        pass
+    if old and old.strip().lower() != new.strip().lower():
+        return True, f"Matched: {old} -> {new}"
+    return True, "Info updated."
+
+
+def wrap_all_lines(text, width):
+    out = []
+    for para in (text or "").splitlines() or [""]:
+        para = para.strip()
+        if not para:
+            if out:
+                out.append("")
+            continue
+        out.extend(textwrap.wrap(para, width=max(8, width)) or [""])
+    return out
+
+
+def _is_kitty_term():
+    return bool(os.environ.get("KITTY_WINDOW_ID")) or "kitty" in os.environ.get("TERM", "").lower()
+
+
+def build_command(mode, query, quality="best", player_mode="TERM"):
+    q = (query or "").strip()
+    qual = quality if quality in QUALITIES else "best"
+    pmode = player_mode if player_mode in PLAYER_MODES else "TERM"
+    if mode in ("ani", "anidub"):
+        cmd = ["ani-cli", "-q", qual]
+        if mode == "anidub":
+            cmd.append("--dub")
+        if pmode in ("TERM", "FULL"):
+            cmd.append("--no-detach")
+        if q:
+            cmd.append(q)
+        return cmd
+    if q:
+        return ["toru", "search", q, "--stream"]
+    return ["toru"]
+
+
+def _get_winsize_px():
+    try:
+        packed = fcntl.ioctl(sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8)
+        rows, cols, xpixel, ypixel = struct.unpack("HHHH", packed)
+        return rows, cols, xpixel, ypixel
+    except Exception:
+        cols, rows = shutil.get_terminal_size((80, 24))
+        return rows, cols, 0, 0
+
+
+def build_env(mode, player_mode="TERM", ep_titles=None):
+    env = os.environ.copy()
+    # Match ani-tui's monochrome/neutral theme inside ani-cli's fzf menus
+    env["FZF_DEFAULT_OPTS"] = (
+        "--color=bg:-1,bg+:#ffffff,fg+:#000000,hl:#87af87,hl+:#000000,"
+        "info:#87af87,prompt:#87afff,pointer:#000000,marker:#87af87,border:#666666 "
+        "--border=rounded --prompt='▶ ' --pointer='▶' "
+        "--footer=' [Enter] Select   [Esc] Back to ani-tui '"
+    )
+    if mode in ("ani", "anidub"):
+        fzf_bin_dir = os.path.join(CACHE_DIR, "bin")
+        fzf_link = os.path.join(fzf_bin_dir, "fzf")
+        if os.path.exists(fzf_link):
+            env["PATH"] = fzf_bin_dir + os.pathsep + env.get("PATH", "")
+        ep_path = os.path.join(CACHE_DIR, "ep_titles.json")
+        if ep_titles:
+            try:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                with open(ep_path, "w", encoding="utf-8") as f:
+                    json.dump(ep_titles, f, ensure_ascii=False)
+                env["ANI_TUI_EP_TITLES"] = ep_path
+            except Exception:
+                pass
+        else:
+            env.pop("ANI_TUI_EP_TITLES", None)
+
+    if mode in ("ani", "anidub") and player_mode in ("TERM", "FULL"):
+        env["ANI_CLI_NO_DETACH"] = "1"
+        wrapper = os.path.join(CACHE_DIR, "ani-tui-mpv")
+        env["ANI_CLI_PLAYER"] = wrapper
+        env["ANI_CLI_TERM_FULL"] = "1" if player_mode == "FULL" else "0"
+        env.pop("ANI_CLI_PLAYER_FLAGS", None)
+    return env
+
+
+_MONO_BOLD_FONT_CACHE = None
+
+
+def _find_mono_bold_font():
+    global _MONO_BOLD_FONT_CACHE
+    if _MONO_BOLD_FONT_CACHE is not None:
+        return _MONO_BOLD_FONT_CACHE or None
+    candidates = [
+        "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMono-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            _MONO_BOLD_FONT_CACHE = p
+            return p
+    if which("fc-match"):
+        for query in ("monospace:style=Bold", "monospace"):
+            try:
+                r = subprocess.run(
+                    ["fc-match", "-f", "%{file}", query],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                )
+                p = (r.stdout or "").strip()
+                if r.returncode == 0 and p and os.path.exists(p):
+                    _MONO_BOLD_FONT_CACHE = p
+                    return p
+            except Exception:
+                pass
+    _MONO_BOLD_FONT_CACHE = ""
+    return None
+
+
+def _encode_kitty_rgba(img, cols, rows):
+    import base64
+    img_w, img_h = img.size
+    raw = img.tobytes()
+    b64 = base64.b64encode(raw)
+    chunks = [b"\x1b_Ga=d,d=A,q=2\x1b\\"]
+    chunk_size = 4096
+    for i in range(0, len(b64), chunk_size):
+        chunk = b64[i:i + chunk_size]
+        more = 1 if (i + chunk_size) < len(b64) else 0
+        if i == 0:
+            hdr = f"a=T,f=32,s={img_w},v={img_h},c={cols},r={rows},m={more},q=2".encode("ascii")
+        else:
+            hdr = f"m={more}".encode("ascii")
+        chunks.append(b"\x1b_G" + hdr + b";" + chunk + b"\x1b\\")
+    return b"".join(chunks)
+
+
+def _emit_preview_cover_and_title(meta, total_width, w=28, h=15):
+    """Emit a single Kitty image containing the cover on the left and 2x regular-font title on the right."""
+    if not meta or not supports_kitty_graphics():
+        return 0, 0, 0
+    font_path = _find_mono_bold_font()
+    cpath = ensure_cover(meta)
+    has_cover = bool(cpath and os.path.exists(cpath) and os.path.getsize(cpath) > 0)
+    if not font_path or not has_cover:
+        return 0, 0, 0
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return 0, 0, 0
+
+    try:
+        cell_w, cell_h = 12, 24
+        with Image.open(cpath) as im:
+            cov = im.convert("RGBA")
+        max_cov_w = w * cell_w
+        max_cov_h = h * cell_h
+        cov.thumbnail((max_cov_w, max_cov_h), Image.Resampling.LANCZOS)
+        cw = max(1, (cov.width + cell_w - 1) // cell_w)
+        ch = h
+
+        side_w = max(20, total_width - (cw + 3))
+        title = (meta.get("title") or "(untitled)").upper()
+        max_chars = max(8, side_w // 2)
+        t_lines = textwrap.wrap(title, width=max_chars)[:2] or [title[:max_chars]]
+        t_rows = 2 * len(t_lines)
+        title_cols = min(side_w, max(len(l) for l in t_lines) * 2)
+
+        total_cols = cw + 3 + title_cols
+        canvas = Image.new("RGBA", (total_cols * cell_w, ch * cell_h), (0, 0, 0, 0))
+        canvas.paste(cov, (0, 0))
+
+        draw = ImageDraw.Draw(canvas)
+        font = ImageFont.truetype(font_path, 34)
+        tx = (cw + 3) * cell_w
+        for idx, line in enumerate(t_lines):
+            draw.text((tx, idx * (2 * cell_h) + 2), line, font=font, fill=(245, 245, 245, 255))
+
+        payload = _encode_kitty_rgba(canvas, total_cols, ch)
+        sys.stdout.buffer.write(payload)
+        sys.stdout.buffer.flush()
+        return cw, ch, t_rows
+    except Exception:
+        return 0, 0, 0
+
+
+def _format_preview_meta(meta, width, include_synopsis=True, skip_title_rows=0):
+    lines = []
+    if skip_title_rows > 0:
+        lines.extend([""] * skip_title_rows)
+    else:
+        title = (meta.get("title") or "(untitled)").upper()
+        for tline in (textwrap.wrap(title, width=max(16, width))[:2] or [title[:width]]):
+            lines.append(f"\033[1;97m{tline}\033[0m")
+    alt = meta.get("title_english")
+    if alt and alt.lower() != (meta.get("title") or "").lower():
+        lines.append(f"\033[2m{alt[:width]}\033[0m")
+
+    badges = []
+    if meta.get("type"):
+        badges.append(str(meta["type"]))
+    if meta.get("episodes"):
+        badges.append(f"{meta['episodes']} EPS")
+    if meta.get("status"):
+        badges.append(str(meta["status"]))
+    if meta.get("score"):
+        badges.append(f"★ {meta['score']}")
+    if badges:
+        lines.append(f"\033[38;5;75;1m{' · '.join(badges)[:width]}\033[0m")
+
+    lines.append("")
+    if meta.get("aired"):
+        lines.append(f"\033[2mAired : \033[0m{meta['aired']}"[:width + 12])
+    if meta.get("genres"):
+        lines.append(f"\033[2mGenres: \033[0m\033[38;5;141m{', '.join(meta['genres'][:5])}\033[0m")
+
+    if include_synopsis:
+        lines.extend(_format_preview_synopsis(meta, width))
+    return lines
+
+
+def _format_preview_synopsis(meta, width):
+    lines = []
+    syn = (meta.get("synopsis") or "").strip()
+    if syn:
+        lines.append("")
+        lines.append("\033[2mSYNOPSIS\033[0m")
+        for para in syn.splitlines():
+            p = para.strip()
+            if not p:
+                lines.append("")
+            else:
+                lines.extend(textwrap.wrap(p, width=max(20, width)))
+    return lines
+
+
+def _emit_preview_cover(meta, w=28, h=15):
+    if not meta or not supports_kitty_graphics() or not which("chafa"):
+        return 0, 0
+    cpath = ensure_cover(meta)
+    if not cpath or not os.path.exists(cpath) or os.path.getsize(cpath) == 0:
+        return 0, 0
+    cmd = ["chafa", "--probe=off", "--format=kitty", "--animate=off", f"--size={w}x{h}", cpath]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+        if r.returncode == 0 and r.stdout:
+            payload = r.stdout.replace(b"\x1b[?25l", b"").replace(b"\x1b[?25h", b"").rstrip(b"\r\n")
+            m_dim = re.search(rb",c=(\d+),r=(\d+)", payload)
+            cw = int(m_dim.group(1)) if m_dim else w
+            ch = int(m_dim.group(2)) if m_dim else h
+            sys.stdout.buffer.write(b"\x1b_Ga=d,d=A,q=2\x1b\\" + payload)
+            sys.stdout.buffer.flush()
+            return cw, ch
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _layout_beside_cover(lines, cw, ch):
+    if cw <= 0 or ch <= 0:
+        return lines
+    pad = " " * (cw + 3)
+    out = []
+    for i in range(max(len(lines), ch)):
+        line = lines[i] if i < len(lines) else ""
+        out.append((pad + line) if i < ch else line)
+    return out
+
+
+def preview_anime(raw_line):
+    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 60)
+    width = max(24, cols - 2)
+    title = re.sub(r"^\s*\d+\s+", "", (raw_line or "")).strip()
+    if not title:
+        return 0
+
+    sys.stdout.write("\033[38;5;75;1mDetails\033[0m\n\n")
+    sys.stdout.flush()
+
+    cache_path = os.path.join(CACHE_DIR, "preview_cache.json")
+    cache = {}
+    if os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+
+    key = title.lower()
+    meta = cache.get(key)
+    if meta is None:
+        try:
+            meta = fetch_anilist_meta(title)
+            if meta:
+                cache[key] = meta
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    json.dump(cache, f, ensure_ascii=False)
+        except Exception:
+            meta = None
+
+    if not meta:
+        print(f"\033[1m{title}\033[0m\n\n\033[2mNo metadata found.\033[0m")
+        return 0
+
+    cw, ch, t_rows = _emit_preview_cover_and_title(meta, width, w=28, h=15)
+    if cw == 0:
+        cw, ch = _emit_preview_cover(meta, w=28, h=15)
+    side_w = max(20, width - (cw + 3)) if cw > 0 else width
+    meta_lines = _format_preview_meta(meta, side_w, include_synopsis=False, skip_title_rows=t_rows)
+    out = _layout_beside_cover(meta_lines, cw, ch)
+    out.extend(_format_preview_synopsis(meta, width))
+    print("\n".join(out))
+    return 0
+
+
+def preview_ep(raw_line):
+    cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 60)
+    width = max(24, cols - 2)
+    m = re.match(r"^\s*(\d+)", raw_line or "")
+    ep_no = m.group(1) if m else ""
+
+    meta = {}
+    meta_path = os.path.join(CACHE_DIR, "current_meta.json")
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except Exception:
+            meta = {}
+
+    details = {}
+    aid = meta.get("id")
+    if aid:
+        det_path = os.path.join(CACHE_DIR, "ep_details.json")
+        if os.path.exists(det_path):
+            try:
+                with open(det_path, "r", encoding="utf-8") as f:
+                    details = (json.load(f).get(str(aid)) or {})
+            except Exception:
+                details = {}
+        if not details:
+            fetch_episode_titles(aid)
+            if os.path.exists(det_path):
+                try:
+                    with open(det_path, "r", encoding="utf-8") as f:
+                        details = (json.load(f).get(str(aid)) or {})
+                except Exception:
+                    details = {}
+
+    sys.stdout.write("\033[38;5;75;1mDetails\033[0m\n\n")
+    sys.stdout.flush()
+
+    cw, ch, t_rows = _emit_preview_cover_and_title(meta, width, w=28, h=15) if meta else (0, 0, 0)
+    if meta and cw == 0:
+        cw, ch = _emit_preview_cover(meta, w=28, h=15)
+    side_w = max(20, width - (cw + 3)) if cw > 0 else width
+
+    meta_lines = _format_preview_meta(meta, side_w, include_synopsis=False, skip_title_rows=t_rows) if meta else []
+    out = _layout_beside_cover(meta_lines, cw, ch)
+
+    ep_info = details.get(ep_no) or {}
+    ep_title = ep_info.get("title") or ""
+    if ep_no:
+        out.append("")
+        out.append("\033[2m" + ("─" * min(width, 64)) + "\033[0m")
+        out.append("")
+        head = f"EPISODE {ep_no}" + (f" · {ep_title}" if ep_title else "")
+        out.append(f"\033[38;5;108;1m{head[:width]}\033[0m")
+        ep_badges = []
+        if ep_info.get("airDate"):
+            ep_badges.append(f"Aired: {ep_info['airDate']}")
+        if ep_info.get("runtime"):
+            ep_badges.append(f"{ep_info['runtime']} min")
+        if ep_info.get("rating"):
+            ep_badges.append(f"★ {ep_info['rating']}")
+        if ep_badges:
+            out.append(f"\033[2m{' · '.join(ep_badges)[:width]}\033[0m")
+        ov = (ep_info.get("overview") or "").strip()
+        if ov:
+            out.append("")
+            for para in ov.splitlines():
+                p = para.strip()
+                if p:
+                    out.extend(textwrap.wrap(p, width=max(20, width)))
+
+    if meta:
+        out.extend(_format_preview_synopsis(meta, width))
+    print("\n".join(out))
+    return 0
+
+
+def run_fzf_wrapper(fzf_args):
+    fzf_bin_dir = os.path.join(CACHE_DIR, "bin")
+    path_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.abspath(p) != os.path.abspath(fzf_bin_dir)]
+    real_fzf = shutil.which("fzf", path=os.pathsep.join(path_parts)) or "/usr/bin/fzf"
+
+    args = list(fzf_args)
+    is_ep_menu = any("Select episode" in str(a) for a in args)
+    is_anime_menu = any("Select anime" in str(a) for a in args)
+    self_bin = os.path.realpath(__file__)
+
+    if is_anime_menu and "--preview" not in args:
+        args += ["--preview", f"{self_bin} --preview-anime {{}}", "--preview-window=right:55%:wrap:border-left"]
+    elif is_ep_menu and "--preview" not in args:
+        args += ["--preview", f"{self_bin} --preview-ep {{}}", "--preview-window=right:55%:wrap:border-left"]
+
+    ep_path = os.environ.get("ANI_TUI_EP_TITLES")
+    if is_ep_menu and ep_path and os.path.exists(ep_path):
+        try:
+            with open(ep_path, "r", encoding="utf-8") as f:
+                ep_titles = json.load(f)
+            raw = sys.stdin.read()
+            lines = []
+            for line in raw.splitlines():
+                s = line.strip()
+                if s in ep_titles and ep_titles[s]:
+                    lines.append(f"{s} · {ep_titles[s]}")
+                else:
+                    lines.append(line)
+            enriched = ("\n".join(lines) + ("\n" if raw.endswith("\n") else "")).encode("utf-8")
+            p = subprocess.run([real_fzf] + args, input=enriched)
+            return p.returncode
+        except Exception:
+            pass
+    os.execv(real_fzf, [real_fzf] + args)
+    return 1
+
+
+def _fmt_time(sec):
+    try:
+        s = max(0, int(sec))
+    except Exception:
+        return "00:00"
+    h, rem = divmod(s, 3600)
+    m, sec_i = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{sec_i:02d}"
+    return f"{m:02d}:{sec_i:02d}"
+
+
+def _extract_ep_label(mpv_args):
+    title = ""
+    for a in mpv_args:
+        if isinstance(a, str) and a.startswith("--force-media-title="):
+            title = a.split("=", 1)[1].strip()
+            break
+    ep_path = os.environ.get("ANI_TUI_EP_TITLES")
+    m = re.search(r"\bEpisode\s+(\d+)\s*$", title)
+    if m and ep_path and os.path.exists(ep_path):
+        ep_no = m.group(1)
+        try:
+            with open(ep_path, "r", encoding="utf-8") as f:
+                ep_titles = json.load(f)
+            if ep_no in ep_titles and ep_titles[ep_no]:
+                return f"Ep {ep_no}: {ep_titles[ep_no]}"
+        except Exception:
+            pass
+    if m:
+        return f"Ep {m.group(1)}"
+    return title
+
+
+def _mpv_ipc_query(sock, prop):
+    payload = (json.dumps({"command": ["get_property", prop]}) + "\n").encode("utf-8")
+    sock.sendall(payload)
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    line = buf.split(b"\n", 1)[0]
+    if not line:
+        return None
+    resp = json.loads(line.decode("utf-8", errors="replace"))
+    if resp.get("error") == "success":
+        return resp.get("data")
+    return None
+
+
+def _render_status_bar(cols, left_bar, ep_label, pos=None, dur=None, paused=False):
+    ts = f"{_fmt_time(pos)} / {_fmt_time(dur)}" if (pos is not None and dur) else "--:-- / --:--"
+    icon = "⏸" if paused else "▶"
+    right_full = f"{icon} {ts} · {ep_label} " if ep_label else f"{icon} {ts} "
+    gap = 4
+    avail_right = cols - len(left_bar) - gap
+    if avail_right >= len(right_full):
+        right = right_full
+    elif avail_right >= len(f"{icon} {ts} "):
+        # Keep timestamp intact, truncate episode title to fit
+        prefix = f"{icon} {ts} · "
+        max_ep = avail_right - len(prefix) - 1
+        if max_ep >= 6 and ep_label:
+            right = prefix + ep_label[:max_ep - 1] + "… "
+        else:
+            right = f"{icon} {ts} "
+    else:
+        right = ""
+    if right:
+        pad = max(gap, cols - len(left_bar) - len(right))
+        return (left_bar + (" " * pad) + right)[:cols]
+    return left_bar[:cols].ljust(cols)
+
+
+def run_mpv_term(mpv_args):
+    full = os.environ.get("ANI_CLI_TERM_FULL") == "1"
+    rows, cols, xpixel, ypixel = _get_winsize_px()
+
+    # Clear screen & kitty graphics, hide cursor
+    sys.stdout.write("\x1b_Ga=d,d=A\x1b\\\x1b[2J\x1b[H\x1b[?25l")
+
+    left_bar = " [Space] Pause  [←/→] Seek ±5s  [↑/↓] ±60s  [9/0] Vol  [m] Mute  [v] Subs  [o] OSD  [q] Menu "
+    if len(left_bar) + 20 > cols:
+        left_bar = " [Space] Pause  [←/→] Seek  [9/0] Vol  [m] Mute  [v] Subs  [q] Menu "
+    ep_label = _extract_ep_label(mpv_args)
+
+    if not full:
+        bar = _render_status_bar(cols, left_bar, ep_label)
+        sys.stdout.write(f"\x1b[{rows};1H\x1b[7m{bar}\x1b[0m")
+    sys.stdout.flush()
+
+    sock_path = os.path.join(CACHE_DIR, f"mpv-{os.getpid()}.sock")
+    try:
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+    except Exception:
+        pass
+
+    if _is_kitty_term():
+        if full:
+            vo_args = [
+                "--vo=kitty",
+                "--vo-kitty-use-shm=yes",
+                "--vo-kitty-alt-screen=yes",
+                "--really-quiet",
+            ]
+        else:
+            left = 2 if cols > 20 else 0
+            vo_args = [
+                "--vo=kitty",
+                "--vo-kitty-use-shm=yes",
+                "--vo-kitty-alt-screen=no",
+                "--vo-kitty-config-clear=no",
+                "--vo-kitty-top=1",
+                f"--vo-kitty-left={left}",
+                "--really-quiet",
+                f"--input-ipc-server={sock_path}",
+            ]
+            if xpixel > 0 and ypixel > 0 and cols > 0 and rows > 4:
+                cell_w = max(1, xpixel // cols)
+                cell_h = max(1, ypixel // rows)
+                px_w = max(100, xpixel - 4 * cell_w)
+                px_h = max(100, ypixel - 3 * cell_h)
+                vo_args += [f"--vo-kitty-width={px_w}", f"--vo-kitty-height={px_h}"]
+            else:
+                vcols = max(20, cols - 4) if cols > 20 else cols
+                vrows = max(5, rows - 4)
+                vo_args += [f"--vo-kitty-rows={vrows}", f"--vo-kitty-cols={vcols}"]
+    else:
+        vo_args = ["--vo=tct", "--really-quiet"]
+
+    stop_evt = threading.Event()
+    proc = subprocess.Popen(["mpv"] + vo_args + list(mpv_args))
+
+    if not full and _is_kitty_term():
+        def _poll_bar():
+            last_bar = None
+            sock = None
+            while not stop_evt.wait(0.5):
+                if proc.poll() is not None:
+                    break
+                try:
+                    if sock is None:
+                        if not os.path.exists(sock_path):
+                            continue
+                        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        sock.settimeout(0.4)
+                        sock.connect(sock_path)
+                    pos = _mpv_ipc_query(sock, "time-pos")
+                    dur = _mpv_ipc_query(sock, "duration")
+                    paused = bool(_mpv_ipc_query(sock, "pause"))
+                    line = _render_status_bar(cols, left_bar, ep_label, pos=pos, dur=dur, paused=paused)
+                    if line != last_bar:
+                        sys.stdout.write(f"\x1b7\x1b[{rows};1H\x1b[7m{line}\x1b[0m\x1b8")
+                        sys.stdout.flush()
+                        last_bar = line
+                except Exception:
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                        sock = None
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_poll_bar, daemon=True)
+        t.start()
+
+    try:
+        return proc.wait()
+    finally:
+        stop_evt.set()
+        try:
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+        except Exception:
+            pass
+        sys.stdout.write("\x1b_Ga=d,d=A\x1b\\\x1b[?25h\x1b[2J\x1b[H")
+        sys.stdout.flush()
+
+
+def cmd_display(mode, query, quality="best", player_mode="TERM"):
+    return " ".join(shlex.quote(x) for x in build_command(mode, query, quality, player_mode))
+
+
+def run_action(stdscr, mode, item, data, quality="best", player_mode="TERM"):
+    title = (item.get("query") or item.get("title") or "").strip()
+    entry = {
+        "title": item.get("title", title),
+        "query": title,
+        "mode": mode,
+        "meta": item.get("meta"),
+        "when": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    recent = data.setdefault("recent", [])
+    recent[:] = [r for r in recent if not (r.get("query") == title and r.get("mode") == mode)]
+    recent.insert(0, entry)
+    del recent[15:]
+    data["quality"] = quality
+    data["player_mode"] = player_mode
+    save_watchlist(data)
+
+    ep_titles = None
+    if mode in ("ani", "anidub"):
+        meta = item.get("meta") or {"title": title}
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(os.path.join(CACHE_DIR, "current_meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False)
+        except Exception:
+            pass
+        if meta.get("id"):
+            ep_titles = meta.get("ep_titles")
+            if ep_titles is None:
+                ep_titles = fetch_episode_titles(meta["id"])
+                if ep_titles:
+                    meta["ep_titles"] = ep_titles
+                    save_watchlist(data)
+
+    cmd = build_command(mode, title, quality=quality, player_mode=player_mode)
+    env = build_env(mode, player_mode=player_mode, ep_titles=ep_titles)
+    clear_kitty_images()
+    curses.def_prog_mode()
+    curses.endwin()
+    try:
+        print(f"\n[ani-tui] Running: {cmd_display(mode, title, quality, player_mode)}\n", flush=True)
+        rc = subprocess.call(cmd, env=env)
+        if rc not in (0, 1, 130):
+            print(f"\n[ani-tui] exited with code {rc}. Press Enter to return...", flush=True)
+            try:
+                input()
+            except EOFError:
+                pass
+    finally:
+        clear_kitty_images()
+        curses.reset_prog_mode()
+        curses.curs_set(0)
+        stdscr.clear()
+        stdscr.refresh()
+
+
+def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading=False):
+    """Draw the right-hand DETAILS pane and return (desired_kitty_img, max_syn_scroll, kitty_titles)."""
+    draw_box(stdscr, win_y, win_x, win_h, win_w, "DETAILS", highlight=False)
+    inner_x = win_x + 2
+    inner_w = max(12, win_w - 4)
+    y = win_y + 2  # space above cover and title
+    if not item:
+        safe_addstr(stdscr, y, inner_x, "No anime selected.", curses.A_DIM)
+        safe_addstr(stdscr, y + 2, inner_x, "Press [a] to add a title.", curses.A_DIM)
+        return None, 0, []
+
+    meta = item.get("meta") or {}
+    title = item.get("title") or item.get("query") or "(untitled)"
+    cover_w = min(32, max(18, int(inner_w * 0.36)))
+    cover_h = min(16, max(8, (win_h - 8) // 2 + 3))
+
+    kitty_img = None
+    cover_path = cover_path_for(meta) if meta else None
+    has_cover_file = bool(cover_path and os.path.exists(cover_path) and os.path.getsize(cover_path) > 0)
+    use_kitty = supports_kitty_graphics() and has_cover_file and which("chafa")
+
+    if use_kitty:
+        # Reserve blank space for Kitty graphics overlay
+        for i in range(cover_h):
+            yy = y + i
+            if yy >= win_y + win_h - 2:
+                break
+            safe_addstr(stdscr, yy, inner_x, " " * cover_w, curses.A_NORMAL)
+        actual_cover_h = min(cover_h, max(0, (win_y + win_h - 2) - y))
+        if actual_cover_h >= 4:
+            kitty_img = (cover_path, y, inner_x, cover_w, actual_cover_h)
+    else:
+        cover_lines = render_cover_lines(meta, cover_w, cover_h) if meta else []
+        if cover_lines:
+            for i, line in enumerate(cover_lines):
+                yy = y + i
+                if yy >= win_y + win_h - 2:
+                    break
+                safe_addstr(stdscr, yy, inner_x, line[:cover_w], curses.A_DIM)
+            actual_cover_h = len(cover_lines)
+        else:
+            ph_h = min(8, max(6, cover_h))
+            for i in range(ph_h):
+                yy = y + i
+                if yy >= win_y + win_h - 2:
+                    break
+                if i == 0 or i == ph_h - 1:
+                    safe_addstr(stdscr, yy, inner_x, "+" + "-" * (cover_w - 2) + "+", curses.A_DIM)
+                elif i == ph_h // 2:
+                    msg = "loading..." if loading else ("no cover" if meta else "no info")
+                    pad = max(0, (cover_w - 2 - len(msg)) // 2)
+                    safe_addstr(stdscr, yy, inner_x, "|" + " " * pad + msg + " " * (cover_w - 2 - pad - len(msg)) + "|", curses.A_DIM)
+                else:
+                    safe_addstr(stdscr, yy, inner_x, "|" + " " * (cover_w - 2) + "|", curses.A_DIM)
+            actual_cover_h = ph_h
+
+    info_x = inner_x + cover_w + 3
+    info_w = max(10, inner_w - (cover_w + 3))
+    iy = y
+    kitty_titles = []
+
+    if _is_kitty_term() and info_w >= 16 and (win_y + win_h - 2 - iy) >= 4:
+        max_chars = max(8, info_w // 2)
+        t_lines = textwrap.wrap(title.upper(), width=max_chars)[:2] or [title.upper()[:max_chars]]
+        for tline in t_lines:
+            if iy + 1 >= win_y + win_h - 2:
+                break
+            safe_addstr(stdscr, iy, info_x, " " * info_w, curses.A_NORMAL)
+            safe_addstr(stdscr, iy + 1, info_x, " " * info_w, curses.A_NORMAL)
+            kitty_titles.append((iy, info_x, info_w, tline))
+            iy += 2
+    else:
+        for tline in (textwrap.wrap(title.upper(), width=info_w)[:2] or [title.upper()[:info_w]]):
+            if iy >= win_y + win_h - 2:
+                break
+            safe_addstr(stdscr, iy, info_x, tline[:info_w], curses.A_BOLD)
+            iy += 1
+
+    alt = meta.get("title_english")
+    badges = []
+    if meta.get("type"):
+        badges.append(str(meta["type"]))
+    if meta.get("episodes"):
+        badges.append(f"{meta['episodes']} EPS")
+    if meta.get("status"):
+        badges.append(str(meta["status"]).upper())
+    if meta.get("score"):
+        badges.append(f"★ {meta['score']}")
+    sub_line = f"[{' • '.join(badges)}]" if badges else ""
+    if alt and alt.lower() != title.lower():
+        sub_line = f"{alt}  {sub_line}".strip()
+    if sub_line and iy < win_y + win_h - 2:
+        safe_addstr(stdscr, iy, info_x, sub_line[:info_w], curses.A_DIM)
+        iy += 1
+
+    iy += 1  # spacer between title/badges and metadata fields
+
+    def ilabel(label, value):
+        nonlocal iy
+        if value is None or value == "" or iy >= win_y + win_h - 2:
+            return
+        lbl = f"{label:<8}: "
+        safe_addstr(stdscr, iy, info_x, lbl[:info_w], curses.A_DIM)
+        safe_addstr(stdscr, iy, info_x + len(lbl), str(value)[:max(0, info_w - len(lbl))], curses.A_BOLD)
+        iy += 1
+
+    if meta:
+        ilabel("TYPE", meta.get("type"))
+        ilabel("EPISODES", meta.get("episodes"))
+        ilabel("STATUS", meta.get("status"))
+        ilabel("AIRED", meta.get("aired"))
+        ilabel("SCORE", meta.get("score"))
+        genres = meta.get("genres") or []
+        if genres:
+            ilabel("GENRES", ", ".join(genres[:4]))
+        ilabel("SOURCE", (meta.get("source") or "").upper())
+    else:
+        safe_addstr(stdscr, iy, info_x, ("Fetching info..." if loading else "No metadata yet."), curses.A_DIM)
+        iy += 1
+        if not loading:
+            safe_addstr(stdscr, iy, info_x, "Press [i] to fetch info.", curses.A_DIM)
+            iy += 1
+
+    syn_y = max(y + actual_cover_h, iy) + 1
+    max_scroll = 0
+    if syn_y < win_y + win_h - 2:
+        syn = (meta.get("synopsis") or item.get("note") or "-").strip()
+        all_lines = wrap_all_lines(syn, inner_w)
+        avail_rows = max(1, (win_y + win_h - 1) - (syn_y + 1))
+        max_scroll = max(0, len(all_lines) - avail_rows)
+        clamped_scroll = max(0, min(syn_scroll, max_scroll))
+
+        if max_scroll > 0:
+            end_line = min(len(all_lines), clamped_scroll + avail_rows)
+            hdr = f"SYNOPSIS ({clamped_scroll + 1}-{end_line}/{len(all_lines)})  [J/K or PgUp/PgDn]"
+        else:
+            hdr = "SYNOPSIS"
+        safe_addstr(stdscr, syn_y, inner_x, hdr[:inner_w], curses.A_BOLD | curses.A_DIM)
+        syn_y += 1
+
+        for line in all_lines[clamped_scroll:clamped_scroll + avail_rows]:
+            if syn_y >= win_y + win_h - 1:
+                break
+            safe_addstr(stdscr, syn_y, inner_x, line[:inner_w], curses.A_NORMAL)
+            syn_y += 1
+
+    return kitty_img, max_scroll, kitty_titles
+
+
+def pick_mode(stdscr, item, data):
+    clear_kitty_images()
+    meta = item.get("meta")
+    rec_mode, rec_reason = recommend_mode(meta)
+    idx = mode_index(rec_mode)
+    quality = data.get("quality", "best")
+    if quality not in QUALITIES:
+        quality = "best"
+    player_mode = data.get("player_mode", "TERM")
+    if player_mode not in PLAYER_MODES:
+        player_mode = "TERM"
+
+    max_y, max_x = stdscr.getmaxyx()
+    w = min(74, max_x - 6)
+    h = 13
+    y = max(2, (max_y - h) // 2)
+    x = max(2, (max_x - w) // 2)
+    title = (item.get("title") or item.get("query") or "Anime")[:w - 10]
+
+    while True:
+        for i in range(h):
+            safe_addstr(stdscr, y + i, x, " " * (w - 1), curses.A_NORMAL)
+        draw_box(stdscr, y, x, h, w, f"WATCH: {title}", highlight=True)
+        safe_addstr(stdscr, y + 1, x + 2, rec_reason[:w - 4], curses.A_DIM)
+        for i, (name, short, desc) in enumerate(MODES):
+            selected = (i == idx)
+            marker = "▶" if selected else " "
+            rec = " (recommended)" if name == rec_mode else ""
+            line = f" {marker} {short:<7}  {desc}{rec}"
+            attr = curses.color_pair(1) | curses.A_BOLD if selected else curses.A_NORMAL
+            safe_addstr(stdscr, y + 3 + i, x + 2, " " * (w - 4), attr)
+            safe_addstr(stdscr, y + 3 + i, x + 2, line[:w - 4], attr)
+
+        is_anicli = MODES[idx][0] in ("ani", "anidub")
+        if is_anicli:
+            safe_addstr(stdscr, y + 7, x + 2, "QUALITY  : ", curses.A_DIM)
+            safe_addstr(stdscr, y + 7, x + 13, f"{quality}  [←/→ or p to switch]", curses.color_pair(11) | curses.A_BOLD)
+            vo_name = "kitty" if _is_kitty_term() else "tct"
+            if player_mode == "TERM":
+                pm_lbl = f"TERM (framed {vo_name} + bar)"
+            elif player_mode == "FULL":
+                pm_lbl = f"FULL (fullscreen {vo_name})"
+            else:
+                pm_lbl = "WINDOW (external mpv)"
+            safe_addstr(stdscr, y + 8, x + 2, "PLAYER   : ", curses.A_DIM)
+            safe_addstr(stdscr, y + 8, x + 13, f"{pm_lbl}  [s to cycle]", curses.color_pair(10) | curses.A_BOLD)
+            safe_addstr(stdscr, y + 9, x + 2, "Controls: Space=pause, ←/→=seek, m=mute, v=subs, q=next/prev menu", curses.A_DIM)
+        else:
+            safe_addstr(stdscr, y + 7, x + 2, "ENGINE   : toru (Nyaa torrent stream)", curses.A_DIM)
+
+        safe_addstr(stdscr, y + h - 2, x + 2, "Enter: play   ↑/↓: mode   ←/→: quality   s: player   Esc: back"[:w - 4], curses.A_DIM)
+        stdscr.refresh()
+        ch = stdscr.getch()
+        if ch in (27, ord("q")):
+            return None, quality, player_mode
+        if ch in (curses.KEY_UP, ord("k")):
+            idx = (idx - 1) % len(MODES)
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            idx = (idx + 1) % len(MODES)
+        elif ch in (curses.KEY_RIGHT, ord("p")) and MODES[idx][0] in ("ani", "anidub"):
+            quality = QUALITIES[(QUALITIES.index(quality) + 1) % len(QUALITIES)]
+        elif ch == curses.KEY_LEFT and MODES[idx][0] in ("ani", "anidub"):
+            quality = QUALITIES[(QUALITIES.index(quality) - 1) % len(QUALITIES)]
+        elif ch == ord("s") and MODES[idx][0] in ("ani", "anidub"):
+            player_mode = PLAYER_MODES[(PLAYER_MODES.index(player_mode) + 1) % len(PLAYER_MODES)]
+        elif ch in (10, 13, curses.KEY_ENTER):
+            return MODES[idx][0], quality, player_mode
+
+
+# ---------------------- async fetch worker ----------------------
+
+def start_fetch(state, item, force=False):
+    if not item:
+        return
+    if not force and item.get("meta"):
+        return
+    key = (item.get("query") or item.get("title") or "").strip().lower()
+    if not key:
+        return
+    inflight = state.setdefault("inflight", set())
+    if key in inflight:
+        return
+    inflight.add(key)
+    state["loading_key"] = key
+    state["msg"] = "Fetching info..."
+
+    def worker():
+        changed, msg = canonicalize_item(item, fetch=True)
+        state.setdefault("fetch_results", []).append({
+            "key": key,
+            "msg": msg,
+            "changed": changed,
+        })
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def apply_fetch_results(state):
+    results = state.get("fetch_results", [])
+    if not results:
+        return False
+    inflight = state.setdefault("inflight", set())
+    visible_before = get_visible_items(state)
+    selected_item = visible_before[state["sel"]] if visible_before and 0 <= state["sel"] < len(visible_before) else None
+    changed_any = False
+    while results:
+        res = results.pop(0)
+        key = res.get("key")
+        if key in inflight:
+            inflight.discard(key)
+        state["msg"] = res.get("msg") or state.get("msg", "")
+        changed_any = True
+    if not inflight:
+        state["loading_key"] = None
+    sort_items(state["data"])
+    if selected_item is not None:
+        visible_after = get_visible_items(state)
+        for i, it in enumerate(visible_after):
+            if it is selected_item:
+                state["sel"] = i
+                break
+    save_watchlist(state["data"])
+    return changed_any
+
+
+def get_visible_items(state):
+    tab = TABS[state["tab_idx"]]
+    items = state["data"].setdefault("items", []) if tab == "ALL" else state["data"].setdefault("recent", [])
+    q = (state.get("search_query") or "").strip().lower()
+    if q:
+        items = [
+            it for it in items
+            if q in (it.get("title") or "").lower() or q in (it.get("query") or "").lower()
+        ]
+    return items
+
+
+def draw(stdscr, state):
+    stdscr.erase()
+    max_y, max_x = stdscr.getmaxyx()
+    if max_y < 20 or max_x < 78:
+        clear_kitty_images()
+        state["last_img_state"] = None
+        safe_addstr(stdscr, 0, 0, "Please resize terminal window (min 78x20)...")
+        stdscr.refresh()
+        return
+
+    for idx, line in enumerate(BANNER):
+        if len(line) < max_x - 2:
+            safe_addstr(stdscr, 1 + idx, 2, line, curses.A_BOLD)
+
+    status_w = 35
+    if max_x >= 80 + status_w + 2:
+        sx = max_x - status_w - 2
+        draw_box(stdscr, 1, sx, 5, status_w, "STATUS")
+        ani_ok = bool(which("ani-cli"))
+        toru_ok = bool(which("toru"))
+        pmode = state["data"].get("player_mode", "TERM")
+        safe_addstr(stdscr, 2, sx + 2, "ANI-CLI  : ", curses.A_DIM)
+        safe_addstr(stdscr, 2, sx + 13, (f"ready ({pmode})" if ani_ok else "missing")[:status_w - 15],
+                    (curses.color_pair(2) if ani_ok else curses.color_pair(3)) | curses.A_BOLD)
+        safe_addstr(stdscr, 3, sx + 2, "TORU     : ", curses.A_DIM)
+        safe_addstr(stdscr, 3, sx + 13, ("ready (nyaa)" if toru_ok else "missing")[:status_w - 15],
+                    (curses.color_pair(2) if toru_ok else curses.color_pair(3)) | curses.A_BOLD)
+        safe_addstr(stdscr, 4, sx + 2, "LIBRARY  : ", curses.A_DIM)
+        safe_addstr(stdscr, 4, sx + 13, f"{len(state['data'].get('items', []))} titles"[:status_w - 15], curses.A_BOLD)
+
+    tab_y = 5
+    cur_x = 2
+    for i, t in enumerate(TABS):
+        label = f" {t} "
+        if i == state["tab_idx"]:
+            safe_addstr(stdscr, tab_y, cur_x, f"[{label}]", curses.color_pair(1) | curses.A_BOLD)
+        else:
+            safe_addstr(stdscr, tab_y, cur_x, f" {label} ", curses.A_DIM)
+        cur_x += len(label) + 3
+
+    items = get_visible_items(state)
+    if items:
+        state["sel"] = max(0, min(state["sel"], len(items) - 1))
+    else:
+        state["sel"] = 0
+    sel = state["sel"]
+    cur = items[sel] if items else None
+
+    top_y = 7
+    bottom_reserved = 3
+    right_h = max_y - top_y - bottom_reserved
+    left_w = max(30, int(max_x * 0.36))
+    right_x = left_w + 3
+    right_w = max_x - right_x - 2
+
+    # Left column: SEARCH box + WATCHLIST box (matches sectools)
+    filter_h = 3
+    draw_box(stdscr, top_y, 2, filter_h, left_w, "FILTER", highlight=(state["input_mode"] == "search"))
+    q_text = f"{state['input_buf']}_" if state["input_mode"] == "search" else state["search_query"]
+    safe_addstr(stdscr, top_y + 1, 4, "Search: ", curses.A_BOLD if q_text else curses.A_DIM)
+    if q_text:
+        safe_addstr(stdscr, top_y + 1, 12, q_text[:left_w - 14], curses.A_BOLD)
+    else:
+        safe_addstr(stdscr, top_y + 1, 12, "press / to filter"[:left_w - 14], curses.A_DIM)
+
+    list_y = top_y + filter_h + 1
+    list_h = max(3, (top_y + right_h) - list_y)
+    tab_name = "WATCHLIST" if TABS[state["tab_idx"]] == "ALL" else "RECENT"
+    list_title = f"{tab_name} ({sel + 1}/{len(items)})" if items else f"{tab_name} (0)"
+    draw_box(stdscr, list_y, 2, list_h, left_w, list_title, highlight=(state["input_mode"] is None))
+
+    if not items:
+        safe_addstr(stdscr, list_y + 1, 4, "No titles found.", curses.A_DIM)
+        safe_addstr(stdscr, list_y + 2, 4, "Press [a] to add an anime.", curses.A_DIM)
+    else:
+        visible_rows = max(1, list_h - 2)
+        start = 0 if sel < visible_rows else sel - visible_rows + 1
+        for i in range(visible_rows):
+            idx = start + i
+            if idx >= len(items):
+                break
+            it = items[idx]
+            t = it.get("title") or it.get("query") or "(untitled)"
+            is_sel = (idx == sel)
+            avail = left_w - 4
+            prefix = "▶ " if is_sel else "  "
+            label = f"{prefix}{t:<{avail}}"[:avail]
+            attr = curses.color_pair(1) | curses.A_BOLD if is_sel else curses.A_NORMAL
+            safe_addstr(stdscr, list_y + 1 + i, 3, " " * (left_w - 2), attr)
+            safe_addstr(stdscr, list_y + 1 + i, 4, label, attr)
+
+    loading = bool(state.get("loading_key")) and cur and ((cur.get("query") or cur.get("title") or "").strip().lower() == state.get("loading_key"))
+    desired_img, max_syn_scroll, kitty_titles = draw_details(
+        stdscr, top_y, right_x, right_h, right_w, cur, syn_scroll=state["syn_scroll"], loading=loading
+    )
+    state["max_syn_scroll"] = max_syn_scroll
+    if state["syn_scroll"] > max_syn_scroll:
+        state["syn_scroll"] = max_syn_scroll
+
+    msg = state.get("msg") or ""
+    if msg:
+        safe_addstr(stdscr, max_y - 2, 2, msg[:max_x - 4], curses.A_DIM)
+
+    if state["input_mode"] == "search":
+        footer = f" Filter: {state['input_buf']}_   [ENTER: Lock | ESC: Clear] "
+    else:
+        footer = " [↑/↓] Nav  [J/K] Scroll  [←/→] Tab  [Enter] Play  [a] Add  [e] Edit  [d] Del  [i] Info  [/] Filter  [q] Quit "
+    safe_addstr(stdscr, max_y - 1, 2, " " * (max_x - 4), curses.A_REVERSE)
+    safe_addstr(stdscr, max_y - 1, 2, footer[:max_x - 4], curses.A_REVERSE)
+    stdscr.refresh()
+
+    # Render Kitty OSC 66 2x title text after curses refresh
+    if kitty_titles:
+        buf = bytearray(b"\x1b7")
+        for ty, tx, tw, tline in kitty_titles:
+            blank = (" " * tw).encode("ascii")
+            buf.extend(f"\x1b[{ty + 1};{tx + 1}H".encode("ascii") + blank)
+            buf.extend(f"\x1b[{ty + 2};{tx + 1}H".encode("ascii") + blank)
+            buf.extend(f"\x1b[{ty + 1};{tx + 1}H\x1b[1;97m\x1b]66;s=2;{tline}\x07\x1b[0m".encode("utf-8"))
+        buf.extend(b"\x1b8")
+        sys.stdout.buffer.write(buf)
+        sys.stdout.buffer.flush()
+
+    # Render Kitty graphics cover after curses refresh so it isn't wiped
+    if desired_img is None:
+        if state.get("last_img_state") is not None:
+            clear_kitty_images()
+        state["last_img_state"] = None
+    else:
+        cpath, cy, cx, cw, ch = desired_img
+        if draw_kitty_cover(cy, cx, cpath, cw, ch):
+            state["last_img_state"] = desired_img
+        else:
+            state["last_img_state"] = None
+
+
+def add_anime(stdscr, data, state):
+    max_y, max_x = stdscr.getmaxyx()
+    state["last_img_state"] = None
+    q = prompt_input(stdscr, max_y - 2, 2, min(max_x - 4, 90), "Add anime")
+    if not q:
+        return
+    item = {"title": q, "query": q, "mode": "ani", "note": "", "meta": None}
+    data.setdefault("items", []).append(item)
+    sort_items(data)
+    state["tab_idx"] = 0
+    state["search_query"] = ""
+    items = get_visible_items(state)
+    for i, it in enumerate(items):
+        if it is item:
+            state["sel"] = i
+            break
+    state["syn_scroll"] = 0
+    save_watchlist(data)
+    state["msg"] = f"Added: {q} (fetching info...)"
+    start_fetch(state, item, force=True)
+
+
+def main(stdscr):
+    try:
+        curses.set_escdelay(25)
+    except Exception:
+        pass
+    curses.curs_set(0)
+    curses.use_default_colors()
+    try:
+        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_WHITE)
+        if curses.COLORS >= 256:
+            curses.init_pair(2, 108, -1)
+            curses.init_pair(3, 203, -1)
+            curses.init_pair(10, 141, -1)
+            curses.init_pair(11, 75, -1)
+        else:
+            curses.init_pair(2, curses.COLOR_GREEN, -1)
+            curses.init_pair(3, curses.COLOR_RED, -1)
+            curses.init_pair(10, curses.COLOR_MAGENTA, -1)
+            curses.init_pair(11, curses.COLOR_BLUE, -1)
+    except Exception:
+        pass
+    stdscr.timeout(150)
+
+    data = load_watchlist()
+    state = {
+        "data": data,
+        "tab_idx": 0,
+        "sel": 0,
+        "syn_scroll": 0,
+        "max_syn_scroll": 0,
+        "search_query": "",
+        "input_mode": None,
+        "input_buf": "",
+        "msg": "",
+        "inflight": set(),
+        "fetch_results": [],
+        "loading_key": None,
+        "last_img_state": None,
+    }
+
+    items = data.get("items", [])
+    if items and not items[0].get("meta"):
+        start_fetch(state, items[0], force=False)
+
+    dirty = True
+    try:
+        while True:
+            if apply_fetch_results(state):
+                dirty = True
+            visible = get_visible_items(state)
+            if visible:
+                state["sel"] = max(0, min(state["sel"], len(visible) - 1))
+            else:
+                state["sel"] = 0
+            cur = visible[state["sel"]] if visible else None
+
+            if dirty:
+                draw(stdscr, state)
+                dirty = False
+            ch = stdscr.getch()
+            if ch == -1:
+                continue
+            dirty = True
+
+            if state["input_mode"] == "search":
+                if ch == 27:
+                    state["input_mode"] = None
+                    state["input_buf"] = ""
+                    state["search_query"] = ""
+                    state["sel"] = 0
+                    state["syn_scroll"] = 0
+                elif ch in (10, 13, curses.KEY_ENTER):
+                    state["search_query"] = state["input_buf"]
+                    state["input_mode"] = None
+                    state["sel"] = 0
+                    state["syn_scroll"] = 0
+                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                    state["input_buf"] = state["input_buf"][:-1]
+                    state["search_query"] = state["input_buf"]
+                    state["sel"] = 0
+                    state["syn_scroll"] = 0
+                elif 32 <= ch <= 126:
+                    state["input_buf"] += chr(ch)
+                    state["search_query"] = state["input_buf"]
+                    state["sel"] = 0
+                    state["syn_scroll"] = 0
+                continue
+
+            if ch in (ord("q"), 27):
+                if state["search_query"]:
+                    state["search_query"] = ""
+                    state["sel"] = 0
+                    state["syn_scroll"] = 0
+                    continue
+                save_watchlist(data)
+                return
+
+            if ch in (curses.KEY_UP, ord("k")):
+                if visible:
+                    state["sel"] = (state["sel"] - 1) % len(visible)
+                    state["syn_scroll"] = 0
+                    cur = visible[state["sel"]]
+                    if not cur.get("meta"):
+                        start_fetch(state, cur, force=False)
+                    else:
+                        state["msg"] = ""
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                if visible:
+                    state["sel"] = (state["sel"] + 1) % len(visible)
+                    state["syn_scroll"] = 0
+                    cur = visible[state["sel"]]
+                    if not cur.get("meta"):
+                        start_fetch(state, cur, force=False)
+                    else:
+                        state["msg"] = ""
+            elif ch in (ord("J"), curses.KEY_NPAGE):
+                step = 5 if ch == curses.KEY_NPAGE else 1
+                state["syn_scroll"] = min(state.get("max_syn_scroll", 0), state["syn_scroll"] + step)
+            elif ch in (ord("K"), curses.KEY_PPAGE):
+                step = 5 if ch == curses.KEY_PPAGE else 1
+                state["syn_scroll"] = max(0, state["syn_scroll"] - step)
+            elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT, 9):
+                delta = -1 if ch == curses.KEY_LEFT else 1
+                state["tab_idx"] = (state["tab_idx"] + delta) % len(TABS)
+                state["sel"] = 0
+                state["syn_scroll"] = 0
+                state["msg"] = ""
+            elif ch == ord("a"):
+                add_anime(stdscr, data, state)
+            elif ch == ord("e"):
+                if cur and TABS[state["tab_idx"]] == "ALL":
+                    max_y, max_x = stdscr.getmaxyx()
+                    state["last_img_state"] = None
+                    new_title = prompt_input(stdscr, max_y - 2, 2, min(max_x - 4, 90), "Title", cur.get("title", ""))
+                    if new_title and new_title != cur.get("title"):
+                        cur["title"] = new_title
+                        cur["query"] = new_title
+                        cur["meta"] = None
+                        sort_items(data)
+                        for i, it in enumerate(get_visible_items(state)):
+                            if it is cur:
+                                state["sel"] = i
+                                break
+                        state["syn_scroll"] = 0
+                        save_watchlist(data)
+                        state["msg"] = "Updated (fetching info...)"
+                        start_fetch(state, cur, force=True)
+                    else:
+                        state["msg"] = ""
+            elif ch == ord("d"):
+                if cur:
+                    if TABS[state["tab_idx"]] == "ALL":
+                        all_items = data.setdefault("items", [])
+                        if cur in all_items:
+                            all_items.remove(cur)
+                    else:
+                        rec_items = data.setdefault("recent", [])
+                        if cur in rec_items:
+                            rec_items.remove(cur)
+                    state["sel"] = max(0, state["sel"] - 1)
+                    state["syn_scroll"] = 0
+                    save_watchlist(data)
+                    state["msg"] = f"Removed: {cur.get('title', '')}"
+            elif ch == ord("i"):
+                if cur:
+                    state["msg"] = "Fetching info..."
+                    start_fetch(state, cur, force=True)
+            elif ch == ord("/"):
+                state["input_mode"] = "search"
+                state["input_buf"] = state["search_query"]
+            elif ch in (10, 13, curses.KEY_ENTER):
+                if cur:
+                    if not cur.get("meta"):
+                        start_fetch(state, cur, force=False)
+                    state["last_img_state"] = None
+                    chosen, qual, pmode = pick_mode(stdscr, cur, data)
+                    if chosen:
+                        run_action(stdscr, chosen, cur, data, quality=qual, player_mode=pmode)
+                    state["last_img_state"] = None
+                else:
+                    add_anime(stdscr, data, state)
+            elif ch == curses.KEY_RESIZE:
+                state["last_img_state"] = None
+            else:
+                if not state.get("loading_key"):
+                    state["msg"] = ""
+    finally:
+        clear_kitty_images()
+
+
+if __name__ == "__main__":
+    _prog = os.path.basename(sys.argv[0])
+    if _prog == "fzf":
+        sys.exit(run_fzf_wrapper(sys.argv[1:]))
+    if len(sys.argv) > 2 and sys.argv[1] == "--preview-anime":
+        sys.exit(preview_anime(sys.argv[2]))
+    if len(sys.argv) > 2 and sys.argv[1] == "--preview-ep":
+        sys.exit(preview_ep(sys.argv[2]))
+    if _prog == "ani-tui-mpv" or (len(sys.argv) > 1 and sys.argv[1] == "--mpv-term"):
+        args = sys.argv[1:] if _prog == "ani-tui-mpv" else sys.argv[2:]
+        try:
+            sys.exit(run_mpv_term(args))
+        except KeyboardInterrupt:
+            sys.stdout.write("\x1b_Ga=d,d=A\x1b\\\x1b[?25h\x1b[2J\x1b[H")
+            sys.stdout.flush()
+            sys.exit(130)
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        clear_kitty_images()
