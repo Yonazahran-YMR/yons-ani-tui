@@ -147,7 +147,7 @@ The lookup uses OpenSubtitles' legacy public endpoint. It needs no API key and n
 - On terminals without kitty graphics, covers need `chafa`. Without it, the details pane shows a placeholder.
 - Not every title has an Indonesian subtitle. The fallback is the embedded English subtitle.
 - The Indonesian subtitle search sends the anime title and episode number to OpenSubtitles.
-- kitty and non-kitty terminals share the same watchlist and settings.
+- kitty and non-kitty terminals share the same watchlist and settings
 
 ## License
 
