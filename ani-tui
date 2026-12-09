@@ -916,6 +916,122 @@ def preview_anime(raw_line):
     return 0
 
 
+def _ep_history_key(meta=None):
+    if meta is None:
+        meta_path = os.path.join(CACHE_DIR, "current_meta.json")
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                meta = {}
+    if not meta:
+        return ""
+    if meta.get("id"):
+        return f"id:{meta['id']}"
+    t = (meta.get("title") or meta.get("query") or "").strip().lower()
+    return f"title:{t}" if t else ""
+
+
+def _load_ep_history():
+    path = os.path.join(CACHE_DIR, "ep_history.json")
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _get_ep_history(meta=None):
+    key = _ep_history_key(meta)
+    if not key:
+        return {}
+    return _load_ep_history().get(key) or {}
+
+
+def _record_ep_history(ep_no, meta=None):
+    ep = str(ep_no or "").strip()
+    key = _ep_history_key(meta)
+    if not ep or not key:
+        return
+    data = _load_ep_history()
+    entry = data.get(key) or {}
+    watched = [str(x) for x in (entry.get("watched") or [])]
+    if ep not in watched:
+        watched.append(ep)
+    data[key] = {
+        "last_ep": ep,
+        "watched": watched[-200:],
+        "pos": dict(entry.get("pos") or {}),
+        "updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(os.path.join(CACHE_DIR, "ep_history.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _get_ep_pos(ep_no, meta=None):
+    ep = str(ep_no or "").strip()
+    if not ep:
+        return 0
+    pos_map = (_get_ep_history(meta).get("pos") or {})
+    try:
+        return int(pos_map.get(ep) or 0)
+    except Exception:
+        return 0
+
+
+def _clear_ep_pos(ep_no, meta=None):
+    ep = str(ep_no or "").strip()
+    key = _ep_history_key(meta)
+    if not ep or not key:
+        return
+    data = _load_ep_history()
+    entry = data.get(key)
+    if not entry:
+        return
+    pos_map = dict(entry.get("pos") or {})
+    if ep in pos_map:
+        pos_map.pop(ep, None)
+        entry["pos"] = pos_map
+        data[key] = entry
+        try:
+            with open(os.path.join(CACHE_DIR, "ep_history.json"), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+
+def _save_ep_pos(ep_no, pos, dur=None, meta=None):
+    ep = str(ep_no or "").strip()
+    key = _ep_history_key(meta)
+    if not ep or not key:
+        return
+    data = _load_ep_history()
+    entry = data.get(key) or {"last_ep": ep, "watched": [ep]}
+    pos_map = dict(entry.get("pos") or {})
+    if pos is not None and pos >= 2 and (not dur or pos < dur - 30):
+        pos_map[ep] = int(pos)
+    elif dur and pos is not None and pos >= dur - 30:
+        pos_map.pop(ep, None)
+    entry["pos"] = pos_map
+    entry["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    data[key] = entry
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(os.path.join(CACHE_DIR, "ep_history.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
 def preview_ep(raw_line):
     cols = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 60)
     width = max(24, cols - 2)
@@ -970,6 +1086,11 @@ def preview_ep(raw_line):
         head = f"EPISODE {ep_no}" + (f" · {ep_title}" if ep_title else "")
         out.append(f"\033[38;5;108;1m{head[:width]}\033[0m")
         ep_badges = []
+        hist = _get_ep_history(meta)
+        if ep_no and hist.get("last_ep") == ep_no:
+            ep_badges.append("\033[38;5;75;1mLAST WATCHED\033[0m")
+        elif ep_no and ep_no in (hist.get("watched") or []):
+            ep_badges.append("\033[38;5;108mWATCHED\033[0m")
         if ep_info.get("airDate"):
             ep_badges.append(f"Aired: {ep_info['airDate']}")
         if ep_info.get("runtime"):
@@ -977,7 +1098,7 @@ def preview_ep(raw_line):
         if ep_info.get("rating"):
             ep_badges.append(f"★ {ep_info['rating']}")
         if ep_badges:
-            out.append(f"\033[2m{' · '.join(ep_badges)[:width]}\033[0m")
+            out.append(f"\033[2m{' · '.join(ep_badges)}\033[0m")
         ov = (ep_info.get("overview") or "").strip()
         if ov:
             out.append("")
@@ -1007,22 +1128,70 @@ def run_fzf_wrapper(fzf_args):
     elif is_ep_menu and "--preview" not in args:
         args += ["--preview", f"{self_bin} --preview-ep {{}}", "--preview-window=right:55%:wrap:border-left"]
 
-    ep_path = os.environ.get("ANI_TUI_EP_TITLES")
-    if is_ep_menu and ep_path and os.path.exists(ep_path):
+    if is_ep_menu:
         try:
-            with open(ep_path, "r", encoding="utf-8") as f:
-                ep_titles = json.load(f)
+            ep_titles = {}
+            ep_path = os.environ.get("ANI_TUI_EP_TITLES")
+            if ep_path and os.path.exists(ep_path):
+                with open(ep_path, "r", encoding="utf-8") as f:
+                    ep_titles = json.load(f)
+            hist = _get_ep_history()
+            last_ep = str(hist.get("last_ep") or "")
+            watched = set(str(x) for x in (hist.get("watched") or []))
             raw = sys.stdin.read()
             lines = []
-            for line in raw.splitlines():
+            last_pos = None
+            for idx, line in enumerate(raw.splitlines(), start=1):
                 s = line.strip()
-                if s in ep_titles and ep_titles[s]:
-                    lines.append(f"{s} · {ep_titles[s]}")
-                else:
-                    lines.append(line)
+                base = f"{s} · {ep_titles[s]}" if (s in ep_titles and ep_titles[s]) else line
+                if last_ep and s == last_ep:
+                    base = f"{base}  \033[38;5;108;1m✓\033[0m"
+                    last_pos = idx
+                elif s in watched:
+                    base = f"{base}  \033[38;5;245m✓\033[0m"
+                lines.append(base)
+            if "--ansi" not in args:
+                args += ["--ansi"]
+            if last_ep and not any(str(a).startswith("--header") for a in args):
+                args += [f"--header=Last watched: Ep {last_ep}"]
+            if last_pos and not any(str(a).startswith("--bind=load:") for a in args):
+                args += [f"--bind=load:pos({last_pos})"]
             enriched = ("\n".join(lines) + ("\n" if raw.endswith("\n") else "")).encode("utf-8")
-            p = subprocess.run([real_fzf] + args, input=enriched)
+            p = subprocess.run([real_fzf] + args, input=enriched, stdout=subprocess.PIPE)
+            if p.stdout:
+                sys.stdout.buffer.write(p.stdout)
+                sys.stdout.buffer.flush()
+            if p.returncode == 0 and p.stdout:
+                sel_txt = p.stdout.decode("utf-8", errors="replace").splitlines()[0]
+                m_ep = re.match(r"^\s*(\d+)", sel_txt)
+                if m_ep:
+                    _record_ep_history(m_ep.group(1))
             return p.returncode
+        except Exception:
+            pass
+    elif not is_anime_menu and any("Playing episode" in str(a) for a in args):
+        try:
+            raw = sys.stdin.read()
+            items = [l.strip() for l in raw.splitlines() if l.strip()]
+            if "replay" in items:
+                hist = _get_ep_history()
+                last_ep = str(hist.get("last_ep") or "")
+                saved_pos = _get_ep_pos(last_ep) if last_ep else 0
+                resume_label = f"resume ({_fmt_time(saved_pos)})" if saved_pos >= 2 else None
+                menu_lines = ([resume_label] if resume_label else []) + items
+                menu_in = ("\n".join(menu_lines) + "\n").encode("utf-8")
+                p = subprocess.run([real_fzf] + args, input=menu_in, stdout=subprocess.PIPE)
+                if p.returncode == 0 and p.stdout:
+                    choice = p.stdout.decode("utf-8", errors="replace").strip()
+                    if resume_label and choice == resume_label:
+                        sys.stdout.buffer.write(b"replay\n")
+                    elif choice == "replay" and last_ep:
+                        _clear_ep_pos(last_ep)
+                        sys.stdout.buffer.write(b"replay\n")
+                    else:
+                        sys.stdout.buffer.write(p.stdout)
+                    sys.stdout.buffer.flush()
+                return p.returncode
         except Exception:
             pass
     os.execv(real_fzf, [real_fzf] + args)
@@ -1039,6 +1208,16 @@ def _fmt_time(sec):
     if h > 0:
         return f"{h}:{m:02d}:{sec_i:02d}"
     return f"{m:02d}:{sec_i:02d}"
+
+
+def _extract_ep_no(mpv_args):
+    for a in mpv_args:
+        if isinstance(a, str) and a.startswith("--force-media-title="):
+            title = a.split("=", 1)[1].strip()
+            m = re.search(r"\bEpisode\s+(\d+)\s*$", title)
+            if m:
+                return m.group(1)
+    return ""
 
 
 def _extract_ep_label(mpv_args):
@@ -1116,6 +1295,10 @@ def run_mpv_term(mpv_args):
     if len(left_bar) + 20 > cols:
         left_bar = " [Space] Pause  [←/→] Seek  [9/0] Vol  [m] Mute  [v] Subs  [q] Menu "
     ep_label = _extract_ep_label(mpv_args)
+    ep_no = _extract_ep_no(mpv_args)
+    if ep_no:
+        _record_ep_history(ep_no)
+    saved_pos = _get_ep_pos(ep_no) if ep_no else 0
 
     if not full:
         bar = _render_status_bar(cols, left_bar, ep_label)
@@ -1136,6 +1319,7 @@ def run_mpv_term(mpv_args):
                 "--vo-kitty-use-shm=yes",
                 "--vo-kitty-alt-screen=yes",
                 "--really-quiet",
+                f"--input-ipc-server={sock_path}",
             ]
         else:
             left = 2 if cols > 20 else 0
@@ -1162,10 +1346,12 @@ def run_mpv_term(mpv_args):
     else:
         vo_args = ["--vo=tct", "--really-quiet"]
 
+    extra_args = [f"--start=+{saved_pos}"] if saved_pos >= 2 else []
     stop_evt = threading.Event()
-    proc = subprocess.Popen(["mpv"] + vo_args + list(mpv_args))
+    playback_state = {"pos": None, "dur": None}
+    proc = subprocess.Popen(["mpv"] + vo_args + extra_args + list(mpv_args))
 
-    if not full and _is_kitty_term():
+    if _is_kitty_term():
         def _poll_bar():
             last_bar = None
             sock = None
@@ -1181,12 +1367,17 @@ def run_mpv_term(mpv_args):
                         sock.connect(sock_path)
                     pos = _mpv_ipc_query(sock, "time-pos")
                     dur = _mpv_ipc_query(sock, "duration")
-                    paused = bool(_mpv_ipc_query(sock, "pause"))
-                    line = _render_status_bar(cols, left_bar, ep_label, pos=pos, dur=dur, paused=paused)
-                    if line != last_bar:
-                        sys.stdout.write(f"\x1b7\x1b[{rows};1H\x1b[7m{line}\x1b[0m\x1b8")
-                        sys.stdout.flush()
-                        last_bar = line
+                    if pos is not None:
+                        playback_state["pos"] = pos
+                    if dur is not None:
+                        playback_state["dur"] = dur
+                    if not full:
+                        paused = bool(_mpv_ipc_query(sock, "pause"))
+                        line = _render_status_bar(cols, left_bar, ep_label, pos=pos, dur=dur, paused=paused)
+                        if line != last_bar:
+                            sys.stdout.write(f"\x1b7\x1b[{rows};1H\x1b[7m{line}\x1b[0m\x1b8")
+                            sys.stdout.flush()
+                            last_bar = line
                 except Exception:
                     if sock is not None:
                         try:
@@ -1207,6 +1398,8 @@ def run_mpv_term(mpv_args):
         return proc.wait()
     finally:
         stop_evt.set()
+        if ep_no and playback_state["pos"] is not None:
+            _save_ep_pos(ep_no, playback_state["pos"], playback_state["dur"])
         try:
             if os.path.exists(sock_path):
                 os.unlink(sock_path)
@@ -1392,6 +1585,9 @@ def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading
         if genres:
             ilabel("GENRES", ", ".join(genres[:4]))
         ilabel("SOURCE", (meta.get("source") or "").upper())
+        hist = _get_ep_history(meta or item)
+        if hist.get("last_ep"):
+            ilabel("LAST EP", f"Ep {hist['last_ep']}")
     else:
         safe_addstr(stdscr, iy, info_x, ("Fetching info..." if loading else "No metadata yet."), curses.A_DIM)
         iy += 1
