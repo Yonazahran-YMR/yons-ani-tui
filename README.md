@@ -12,6 +12,11 @@ A terminal UI for managing your anime watchlist, browsing metadata & covers, and
 
 ## Requirements
 
+The universal (non-kitty) path adds no extra dependencies: `chafa` from the
+distro repos renders covers, everything else is Python standard library. On
+kitty the original kitty-graphics path is used unchanged.
+
+
 ### System dependencies
 - **Required**: `python3`, `ani-cli` (and/or `toru`), `mpv`, `fzf`
 - **Recommended**: `kitty` (for high-res covers, 2× titles, and in-terminal video), `chafa`, `Pillow`

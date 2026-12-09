@@ -190,8 +190,9 @@ def apply_accent(hexv):
     lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
     fg = curses.COLOR_BLACK if lum > 0.5 else curses.COLOR_WHITE
     try:
-        curses.init_pair(20, fg, idx)
-        curses.init_pair(21, idx, -1)
+        if curses.COLOR_PAIRS > 21:
+            curses.init_pair(20, fg, idx)
+            curses.init_pair(21, idx, -1)
     except curses.error:
         pass
 
@@ -201,8 +202,11 @@ def init_palette_pairs():
         return
     for r, row in enumerate(COLOR_GRID):
         for c, hexv in enumerate(row):
+            pair = 50 + r * 12 + c
+            if pair >= curses.COLOR_PAIRS:
+                continue
             try:
-                curses.init_pair(50 + r * 12 + c, nearest_color(hexv), -1)
+                curses.init_pair(pair, nearest_color(hexv), -1)
             except curses.error:
                 pass
 
@@ -522,6 +526,7 @@ def color_screen(stdscr, current):
 
 
 def settings_screen(stdscr, data, state):
+    clear_kitty_images()
     clear_ansi_cover(state)
     state["ansi_sig"] = None
     state["last_img_state"] = None
