@@ -2,6 +2,8 @@
 import colorsys
 import curses
 import fcntl
+import gzip
+import io
 import json
 import os
 import re
@@ -17,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime
 
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ani-tui")
@@ -267,7 +270,11 @@ def _ensure_wrappers():
         os.makedirs(fzf_bin_dir, exist_ok=True)
     except Exception:
         return
-    for link_path in (os.path.join(fzf_bin_dir, "fzf"), os.path.join(CACHE_DIR, "ani-tui-mpv")):
+    for link_path in (
+        os.path.join(fzf_bin_dir, "fzf"),
+        os.path.join(CACHE_DIR, "ani-tui-mpv"),
+        os.path.join(fzf_bin_dir, "mpv"),
+    ):
         try:
             if os.path.islink(link_path):
                 if os.path.realpath(link_path) == self_bin:
@@ -278,6 +285,374 @@ def _ensure_wrappers():
             os.symlink(self_bin, link_path)
         except Exception:
             pass
+
+
+# ---------------- Indonesian subtitles (OpenSubtitles legacy, no API key) ----------------
+
+_OS_BASE = "https://rest.opensubtitles.org/search"
+_OS_HEADERS = {
+    "User-Agent": "ani-tui/1.0 (+https://github.com/Yonazahran-YMR/yons-ani-tui)",
+    "Referer": "https://www.opensubtitles.org/",
+    "Accept": "application/json",
+}
+
+
+def _norm_title(text):
+    t = (text or "").lower()
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    return " ".join(t.split())
+
+
+def _season_nums(text):
+    s = (text or "").lower()
+    nums = set()
+    for pat in (r"season\s*(\d+)", r"(\d+)(?:st|nd|rd|th)\s+season", r"\bs(\d+)\b"):
+        nums.update(int(n) for n in re.findall(pat, s))
+    m = re.search(r"\b(\d{1,2})$", s.strip())
+    if m and 2 <= int(m.group(1)) <= 20:
+        nums.add(int(m.group(1)))
+    return nums
+
+
+def _year_from_meta(meta):
+    m = re.search(r"(\d{4})", (meta or {}).get("aired") or "")
+    return int(m.group(1)) if m else 0
+
+
+def _read_current_meta():
+    try:
+        with open(os.path.join(CACHE_DIR, "current_meta.json"), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _os_search(title, ep):
+    parts = []
+    if ep:
+        try:
+            parts.append(f"episode-{int(ep)}")
+        except Exception:
+            pass
+    parts.append("query-" + urllib.parse.quote(title.lower(), safe=""))
+    parts.append("sublanguageid-ind")
+    url = _OS_BASE + "/" + "/".join(parts)
+    try:
+        req = urllib.request.Request(url, headers=_OS_HEADERS)
+        with urllib.request.urlopen(req, timeout=4) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _score_sub(meta, query, ep, row):
+    movie = row.get("MovieName") or ""
+    name = row.get("SubFileName") or ""
+    aliases = [query, (meta or {}).get("title"), (meta or {}).get("title_english")]
+    movie_tokens = set(_norm_title(movie).split())
+    cover = 0.0
+    for alias in aliases:
+        q_tokens = set(_norm_title(alias).split())
+        if q_tokens:
+            cover = max(cover, len(q_tokens & movie_tokens) / len(q_tokens))
+    if cover < 0.6:
+        return None
+    score = cover * 60.0
+    row_ep = str(row.get("SeriesEpisode") or "").strip()
+    if ep:
+        try:
+            want_ep = int(ep)
+        except Exception:
+            want_ep = None
+        if want_ep is not None and row_ep == str(want_ep):
+            score += 30
+        else:
+            em = re.search(r"(?:s\d+[ .]?e|e(?:p(?:isode)?)?[ .]?)(\d+)", name, re.I)
+            if want_ep is None or not em or int(em.group(1)) != want_ep:
+                return None
+            score += 15
+    elif row_ep not in ("", "0"):
+        return None
+    qs = _season_nums(query)
+    row_s = str(row.get("SeriesSeason") or "").strip()
+    if qs and row_s.isdigit():
+        if int(row_s) not in qs:
+            return None
+        score += 15
+    elif not qs and row_s.isdigit() and int(row_s) > 0 and int(row_s) != 1:
+        score -= 5
+    meta_year = _year_from_meta(meta)
+    try:
+        row_year = int(str(row.get("MovieYear") or "0")[:4])
+    except Exception:
+        row_year = 0
+    if meta_year and row_year:
+        if ep:
+            score += 10 if abs(meta_year - row_year) <= 2 else -10
+        elif abs(meta_year - row_year) > 2:
+            return None
+    if (row.get("SubFormat") or "").lower() == "srt":
+        score += 2
+    if (row.get("SubDownloadLink") or "").startswith("http"):
+        score += 1
+    return score
+
+
+def _title_variants(meta, query):
+    out = []
+    for t in (query, (meta or {}).get("title"), (meta or {}).get("title_english")):
+        t = (t or "").strip()
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def _pick_id_sub(meta, query, ep):
+    best = None
+    best_score = 0.0
+    started = time.monotonic()
+    for variant in _title_variants(meta, query):
+        for row in _os_search(variant, ep):
+            s = _score_sub(meta, variant, ep, row)
+            if s is not None and s > best_score:
+                best, best_score = row, s
+        if best_score >= 80 or time.monotonic() - started > 7:
+            break
+    return best if best_score >= 50 else None
+
+
+def _sub_cache_dir(meta):
+    key = str((meta or {}).get("id") or _norm_title((meta or {}).get("title") or "unknown")).replace(" ", "_")
+    return os.path.join(CACHE_DIR, "subs", key)
+
+
+def _cached_sub(meta, ep):
+    folder = _sub_cache_dir(meta)
+    for ext in ("srt", "ass"):
+        path = os.path.join(folder, f"{ep or 'movie'}.id.{ext}")
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return path
+    return None
+
+
+def _download_id_sub(row, meta, ep):
+    link = row.get("SubDownloadLink") or row.get("ZipDownloadLink")
+    if not link:
+        return None
+    try:
+        req = urllib.request.Request(link, headers=_OS_HEADERS)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            raw = r.read()
+    except Exception:
+        return None
+    text = ""
+    raw_text = b""
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw_text = gzip.decompress(raw)
+        except Exception:
+            raw_text = b""
+    elif raw[:2] == b"PK":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                names = [n for n in z.namelist() if n.lower().endswith((".srt", ".ass", ".ssa"))]
+                if names:
+                    raw_text = z.read(names[0])
+        except Exception:
+            raw_text = b""
+    else:
+        raw_text = raw
+    for enc in ("utf-8-sig", "utf-8", "cp1252"):
+        try:
+            text = raw_text.decode(enc)
+            break
+        except Exception:
+            text = ""
+    text = text.lstrip("\ufeff")
+    if "-->" not in text:
+        return None
+    ext = "ass" if "[Script Info]" in text[:600] else "srt"
+    folder = _sub_cache_dir(meta)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{ep or 'movie'}.id.{ext}")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+    except Exception:
+        return None
+
+
+def resolve_id_subtitle(meta, title, ep):
+    try:
+        data = load_watchlist()
+    except Exception:
+        return None
+    if data.get("subtitle_lang") != "ind":
+        return None
+    cached = _cached_sub(meta, ep)
+    if cached:
+        return cached
+    row = _pick_id_sub(meta, title or (meta or {}).get("title") or "", ep)
+    if not row:
+        return None
+    return _download_id_sub(row, meta, ep)
+
+
+_SUB_SELECT_LUA = r"""local subkey = os.getenv("ANI_TUI_SUB_KEY")
+local delayfile = os.getenv("ANI_TUI_SUB_DELAY_FILE")
+local ready = false
+
+local function read_saved()
+  if not subkey or not delayfile then return nil end
+  local f = io.open(delayfile, "r")
+  if not f then return nil end
+  for line in f:lines() do
+    local k, v = line:match("^([^%s]+)\t(.+)$")
+    if k == subkey then f:close(); return tonumber(v) end
+  end
+  f:close()
+  return nil
+end
+
+local function save_delay(v)
+  if not subkey or not delayfile or not v then return end
+  local lines, found = {}, false
+  local f = io.open(delayfile, "r")
+  if f then
+    for line in f:lines() do
+      local k = line:match("^([^%s]+)\t")
+      if k == subkey then
+        lines[#lines+1] = subkey .. "\t" .. string.format("%.2f", v)
+        found = true
+      else
+        lines[#lines+1] = line
+      end
+    end
+    f:close()
+  end
+  if not found then
+    lines[#lines+1] = subkey .. "\t" .. string.format("%.2f", v)
+  end
+  local out = io.open(delayfile, "w")
+  if out then
+    out:write(table.concat(lines, "\n") .. "\n")
+    out:close()
+  end
+end
+
+local function pick()
+  local tracks = mp.get_property_native("track-list") or {}
+  for _, t in ipairs(tracks) do
+    if t.type == "sub" and t.external then
+      local f = t["external-filename"] or ""
+      if f:match("%.id%.srt$") or f:match("%.id%.ass$") then
+        mp.set_property("sid", t.id)
+        return
+      end
+    end
+  end
+end
+
+mp.register_event("file-loaded", function()
+  local d = read_saved()
+  if d then mp.set_property_number("sub-delay", d) end
+  ready = true
+  pick()
+end)
+
+mp.observe_property("sub-delay", "number", function(_, v)
+  if ready and v then save_delay(v) end
+end)
+"""
+
+
+def _sub_select_script():
+    path = os.path.join(CACHE_DIR, "select-id-sub.lua")
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        need = True
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    need = f.read() != _SUB_SELECT_LUA
+            except Exception:
+                need = True
+        if need:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(_SUB_SELECT_LUA)
+        return path
+    except Exception:
+        return None
+
+
+def _sub_key(meta):
+    meta = meta or {}
+    if meta.get("id"):
+        return "id:" + str(meta["id"])
+    return "title:" + _norm_title(meta.get("title") or "")
+
+
+def sub_delay_env(meta):
+    return {
+        "ANI_TUI_SUB_KEY": _sub_key(meta),
+        "ANI_TUI_SUB_DELAY_FILE": os.path.join(CACHE_DIR, "sub_delays.tsv"),
+    }
+
+
+def subtitle_args_for_mpv(meta, title, ep):
+    path = resolve_id_subtitle(meta, title, ep)
+    if not path:
+        return []
+    try:
+        delay = float(load_watchlist().get("sub_delay") or 0)
+    except Exception:
+        delay = 0.0
+    args = [f"--sub-file={path}", f"--sub-delay={delay:.2f}"]
+    script = _sub_select_script()
+    if script:
+        args.append(f"--script={script}")
+    return args
+
+
+def _media_title_from_args(args):
+    val = ""
+    for i, a in enumerate(args):
+        if a == "--force-media-title" and i + 1 < len(args):
+            val = args[i + 1]
+            break
+        if a.startswith("--force-media-title="):
+            val = a.split("=", 1)[1]
+            break
+    m = re.match(r"^(.*?)\s+Episode\s+\d+", val, re.I)
+    return m.group(1).strip() if m else val.strip()
+
+
+def _real_mpv_path():
+    cache_bin = os.path.abspath(os.path.join(CACHE_DIR, "bin"))
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and os.path.abspath(p) != cache_bin]
+    return shutil.which("mpv", path=os.pathsep.join(parts))
+
+
+def mpv_wrapper(argv):
+    real = _real_mpv_path()
+    if not real:
+        sys.stderr.write("ani-tui: real mpv not found\n")
+        return 127
+    if any(a in ("--version", "--help", "--list-options") for a in argv):
+        os.execv(real, [real] + argv)
+    title = _media_title_from_args(argv)
+    ep = _extract_ep_no(argv)
+    meta = _read_current_meta()
+    args = subtitle_args_for_mpv(meta, title, ep) if title else []
+    if os.environ.get("ANI_TUI_SUB_DEBUG"):
+        sys.stderr.write(f"[ani-tui] subtitle args: {args}\n")
+    env = os.environ.copy()
+    if args:
+        env.update(sub_delay_env(meta))
+    os.execve(real, [real] + args + list(argv), env)
+    return 0
 
 
 def sort_items(data):
@@ -317,6 +692,8 @@ def load_watchlist():
             data.setdefault("app_name", "SCHERMITZ")
             data.setdefault("accent", DEFAULT_ACCENT)
             data.setdefault("covers", True)
+            data.setdefault("subtitle_lang", "eng")
+            data.setdefault("sub_delay", 0.0)
             sort_items(data)
             return data
         except Exception:
@@ -329,6 +706,8 @@ def load_watchlist():
         "app_name": "SCHERMITZ",
         "accent": DEFAULT_ACCENT,
         "covers": True,
+        "subtitle_lang": "eng",
+        "sub_delay": 0.0,
     }
     sort_items(data)
     save_watchlist(data)
@@ -451,6 +830,9 @@ SETTINGS_ROWS = [
     ("section", "GENERAL"),
     ("name", "Name"),
     ("accent", "Accent"),
+    ("section", "SUBTITLES"),
+    ("subtitle", "Language"),
+    ("delay", "Delay"),
     ("section", "APPEARANCE"),
     ("covers", "Covers"),
 ]
@@ -560,6 +942,15 @@ def settings_screen(stdscr, data, state):
             elif kind == "accent":
                 safe_addstr(stdscr, row, vx, "██", curses.color_pair(21))
                 safe_addstr(stdscr, row, vx + 2, " " + (data.get("accent") or DEFAULT_ACCENT), attr)
+            elif kind == "subtitle":
+                labels = {"eng": "English", "ind": "Indonesian (auto)", "off": "Off"}
+                safe_addstr(stdscr, row, vx, labels.get(data.get("subtitle_lang"), "English"), attr)
+            elif kind == "delay":
+                try:
+                    delay = float(data.get("sub_delay") or 0)
+                except Exception:
+                    delay = 0.0
+                safe_addstr(stdscr, row, vx, f"{delay:+.1f}s", attr)
             elif kind == "covers":
                 safe_addstr(stdscr, row, vx, "ON" if data.get("covers", True) else "OFF", attr)
             row += 1
@@ -597,6 +988,20 @@ def settings_screen(stdscr, data, state):
                 data["accent"] = picked
                 apply_accent(picked)
                 save_watchlist(data)
+        elif current == "subtitle":
+            step = -1 if ch == curses.KEY_LEFT else 1
+            langs = ["eng", "ind", "off"]
+            cur = data.get("subtitle_lang") if data.get("subtitle_lang") in langs else "eng"
+            data["subtitle_lang"] = langs[(langs.index(cur) + step) % len(langs)]
+            save_watchlist(data)
+        elif current == "delay":
+            step = -0.5 if ch == curses.KEY_LEFT else 0.5
+            try:
+                delay = float(data.get("sub_delay") or 0)
+            except Exception:
+                delay = 0.0
+            data["sub_delay"] = max(-10.0, min(10.0, round(delay + step, 1)))
+            save_watchlist(data)
         elif current == "covers":
             data["covers"] = not bool(data.get("covers", True))
             save_watchlist(data)
@@ -1106,7 +1511,8 @@ def build_env(mode, player_mode="TERM", ep_titles=None):
     if mode in ("ani", "anidub"):
         fzf_bin_dir = os.path.join(CACHE_DIR, "bin")
         fzf_link = os.path.join(fzf_bin_dir, "fzf")
-        if os.path.exists(fzf_link):
+        mpv_link = os.path.join(fzf_bin_dir, "mpv")
+        if os.path.exists(fzf_link) or os.path.exists(mpv_link):
             env["PATH"] = fzf_bin_dir + os.pathsep + env.get("PATH", "")
         ep_path = os.path.join(CACHE_DIR, "ep_titles.json")
         if ep_titles:
@@ -1780,7 +2186,7 @@ def run_mpv_term(mpv_args):
     # Clear screen & kitty graphics, hide cursor
     sys.stdout.write("\x1b_Ga=d,d=A\x1b\\\x1b[2J\x1b[H\x1b[?25l")
 
-    left_bar = " [Space] Pause  [←/→] Seek ±5s  [↑/↓] ±60s  [9/0] Vol  [m] Mute  [v] Subs  [o] OSD  [q] Menu "
+    left_bar = " [Space] Pause  [←/→] Seek ±5s  [↑/↓] ±60s  [9/0] Vol  [m] Mute  [v] Subs  [z/Z] Sync  [q] Menu "
     if len(left_bar) + 20 > cols:
         left_bar = " [Space] Pause  [←/→] Seek  [9/0] Vol  [m] Mute  [v] Subs  [q] Menu "
     ep_label = _extract_ep_label(mpv_args)
@@ -1836,9 +2242,13 @@ def run_mpv_term(mpv_args):
         vo_args = ["--vo=tct", "--really-quiet"]
 
     extra_args = [f"--start=+{saved_pos}"] if saved_pos >= 2 else []
+    sub_args = subtitle_args_for_mpv(_read_current_meta(), _media_title_from_args(mpv_args), ep_no)
     stop_evt = threading.Event()
     playback_state = {"pos": None, "dur": None}
-    proc = subprocess.Popen(["mpv"] + vo_args + extra_args + list(mpv_args))
+    child_env = os.environ.copy()
+    if sub_args:
+        child_env.update(sub_delay_env(_read_current_meta()))
+    proc = subprocess.Popen(["mpv"] + vo_args + extra_args + sub_args + list(mpv_args), env=child_env)
 
     if _is_kitty_term():
         def _poll_bar():
@@ -2644,6 +3054,8 @@ def main(stdscr):
 
 if __name__ == "__main__":
     _prog = os.path.basename(sys.argv[0])
+    if _prog == "mpv":
+        sys.exit(mpv_wrapper(sys.argv[1:]))
     if _prog == "fzf":
         sys.exit(run_fzf_wrapper(sys.argv[1:]))
     if len(sys.argv) > 2 and sys.argv[1] == "--preview-anime":
