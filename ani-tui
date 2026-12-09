@@ -965,17 +965,12 @@ def render_cover_ansi(meta, w, h, colors):
 
 
 def emit_ansi_cover(stdscr, state, cover):
-    prev = state.get("ansi_rect")
     cur = tuple(cover[:4]) if cover else None
     sig = (cur, hash(tuple(cover[4]))) if cover else None
     if sig == state.get("ansi_sig"):
         return
     state["ansi_sig"] = sig
     chunks = []
-    if prev and prev != cur:
-        py, px, pw, ph = prev
-        for i in range(ph):
-            chunks.append(f"\x1b[{py + i + 1};{px + 1}H" + " " * pw)
     if cover:
         y, x, w, h, lines = cover
         for i, line in enumerate(lines[:h]):
@@ -2063,10 +2058,13 @@ def get_visible_items(state):
 
 
 def draw(stdscr, state):
-    if state.pop("force_redraw", False):
+    draw_key = (state.get("tab_idx"), state.get("sel"), state.get("search_query"))
+    if state.pop("force_redraw", False) or state.get("last_draw_key") != draw_key:
         stdscr.clear()
+        state["ansi_sig"] = None
     else:
         stdscr.erase()
+    state["last_draw_key"] = draw_key
     max_y, max_x = stdscr.getmaxyx()
     if max_y < 20 or max_x < 78:
         clear_kitty_images()
