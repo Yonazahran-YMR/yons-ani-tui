@@ -753,6 +753,23 @@ def emit_ansi_cover(stdscr, state, cover):
     state["ansi_rect"] = cur
 
 
+def clear_ansi_cover(state):
+    rect = state.get("ansi_rect")
+    state["ansi_rect"] = None
+    state["ansi_sig"] = None
+    if not rect:
+        return
+    py, px, pw, ph = rect
+    chunks = [f"\x1b[{py + i + 1};{px + 1}H" + " " * pw for i in range(ph)]
+    try:
+        cy, cx = curses.getsyx()
+        chunks.append(f"\x1b[{cy + 1};{cx + 1}H")
+        sys.stdout.write("".join(chunks))
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def recommend_mode(meta):
     if not meta:
         return "ani", "Recommended: SUB. Use TORRENT for Blu-rays/OVAs/movies."
@@ -1045,12 +1062,15 @@ def _emit_preview_cover(meta, w=28, h=15):
     return 0, 0
 
 
-def _emit_preview_cover_symbols(meta, w=22, h=16):
+_SGR_STRIP = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def render_preview_cover(meta, w=22, h=16):
     if not meta or supports_kitty_graphics() or not which("chafa"):
-        return 0, 0
+        return []
     cpath = ensure_cover(meta)
     if not cpath or not os.path.exists(cpath) or os.path.getsize(cpath) == 0:
-        return 0, 0
+        return []
     cmd = ["chafa", "--probe=off", f"--size={w}x{h}", "--format=symbols", "--colors=256",
            "--symbols=half", "--dither=none", cpath]
     try:
@@ -1058,12 +1078,22 @@ def _emit_preview_cover_symbols(meta, w=22, h=16):
         if r.returncode == 0 and r.stdout:
             data = r.stdout.decode("utf-8", errors="replace")
             data = re.sub(r"\x1b\[\?[0-9;]*[A-Za-z]", "", data)
-            sys.stdout.write(data)
-            sys.stdout.flush()
-            return w, h
+            return data.splitlines()[:h]
     except Exception:
         pass
-    return 0, 0
+    return []
+
+
+def _compose_beside(cover_lines, cw, meta_lines):
+    out = []
+    for i, line in enumerate(cover_lines):
+        visible = len(_SGR_STRIP.sub("", line))
+        left = line + " " * max(1, cw - visible + 3)
+        right = meta_lines[i] if i < len(meta_lines) else ""
+        out.append(left + right)
+    if len(meta_lines) > len(cover_lines):
+        out.extend(meta_lines[len(cover_lines):])
+    return out
 
 
 def _layout_beside_cover(lines, cw, ch):
@@ -1114,13 +1144,15 @@ def preview_anime(raw_line):
         return 0
 
     cw, ch, t_rows = _emit_preview_cover_and_title(meta, width, w=28, h=15)
+    cover_lines = []
     if cw == 0:
         cw, ch = _emit_preview_cover(meta, w=28, h=15)
     if cw == 0:
-        cw, ch = _emit_preview_cover_symbols(meta, w=22, h=16)
+        cover_lines = render_preview_cover(meta, w=22, h=16)
+        cw, ch = (22, len(cover_lines)) if cover_lines else (0, 0)
     side_w = max(20, width - (cw + 3)) if cw > 0 else width
     meta_lines = _format_preview_meta(meta, side_w, include_synopsis=False, skip_title_rows=t_rows)
-    out = _layout_beside_cover(meta_lines, cw, ch)
+    out = _compose_beside(cover_lines, cw, meta_lines) if cover_lines else _layout_beside_cover(meta_lines, cw, ch)
     out.extend(_format_preview_synopsis(meta, width))
     print("\n".join(out))
     return 0
@@ -1164,14 +1196,16 @@ def preview_ep(raw_line):
     sys.stdout.flush()
 
     cw, ch, t_rows = _emit_preview_cover_and_title(meta, width, w=28, h=15) if meta else (0, 0, 0)
+    cover_lines = []
     if meta and cw == 0:
         cw, ch = _emit_preview_cover(meta, w=28, h=15)
     if meta and cw == 0:
-        cw, ch = _emit_preview_cover_symbols(meta, w=22, h=16)
+        cover_lines = render_preview_cover(meta, w=22, h=16)
+        cw, ch = (22, len(cover_lines)) if cover_lines else (0, 0)
     side_w = max(20, width - (cw + 3)) if cw > 0 else width
 
     meta_lines = _format_preview_meta(meta, side_w, include_synopsis=False, skip_title_rows=t_rows) if meta else []
-    out = _layout_beside_cover(meta_lines, cw, ch)
+    out = _compose_beside(cover_lines, cw, meta_lines) if cover_lines else _layout_beside_cover(meta_lines, cw, ch)
 
     ep_info = details.get(ep_no) or {}
     ep_title = ep_info.get("title") or ""
@@ -2129,7 +2163,7 @@ def main(stdscr):
                     if not cur.get("meta"):
                         start_fetch(state, cur, force=False)
                     state["last_img_state"] = None
-                    state["ansi_sig"] = None
+                    clear_ansi_cover(state)
                     chosen, qual, pmode = pick_mode(stdscr, cur, data)
                     if chosen:
                         run_action(stdscr, chosen, cur, data, quality=qual, player_mode=pmode)
@@ -2139,7 +2173,9 @@ def main(stdscr):
                     add_anime(stdscr, data, state)
             elif ch == curses.KEY_RESIZE:
                 state["last_img_state"] = None
+                state["ansi_rect"] = None
                 state["ansi_sig"] = None
+                stdscr.clear()
             else:
                 if not state.get("loading_key"):
                     state["msg"] = ""
