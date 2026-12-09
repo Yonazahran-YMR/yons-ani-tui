@@ -1,52 +1,68 @@
 # ani-tui
 
-A terminal UI for managing your anime watchlist, browsing metadata & covers, and streaming episodes via [`ani-cli`](https://github.com/pystardust/ani-cli) or [`toru`](https://github.com/sweetbbak/toru) + `mpv`.
+A curses terminal UI for anime: keep a watchlist, browse AniList metadata and covers, then stream episodes through [`ani-cli`](https://github.com/pystardust/ani-cli) or [`toru`](https://github.com/sweetbbak/toru) with `mpv`.
+
+It runs in kitty with high-resolution covers and in-terminal video, and in ordinary 256-color terminals with ANSI covers and a normal mpv window.
 
 ## Features
 
-- **Watchlist & Recent tabs** (`ALL` / `RECENT`) with live search/filtering (`/`)
-- **AniList metadata & cover art** with scrollable synopsis (`J`/`K` or `PgUp`/`PgDn`)
-- **High-res Kitty graphics** support (cover art, 2× titles via `OSC 66`, and in-terminal `mpv --vo=kitty` playback with a bottom progress bar)
-- **Rich `fzf` previews** for anime and episode selection (cover art, episode overview, air date, rating, and synopsis)
-- **Fallback support** on non-Kitty Linux/macOS terminals (`chafa --format=symbols` covers and `WINDOW` `mpv` playback)
+- Watchlist and Recent tabs with live filtering (`/`)
+- AniList metadata, score, genres and a scrollable synopsis (`J` / `K` or `PgUp` / `PgDn`)
+- Cover art through kitty graphics, or 256-color ANSI art on other terminals
+- fzf previews for anime and episode pickers, with cover, episode info, rating and synopsis
+- Settings for banner name, accent color, subtitle language and cover display (`s`)
+- Optional Indonesian subtitles, English by default, with per-anime delay memory
+- Episode history and resume from the upstream project
+- Player modes: TERM, FULL and WINDOW
 
 ## Requirements
 
-The universal (non-kitty) path adds no extra dependencies: `chafa` from the
-distro repos renders covers, everything else is Python standard library. On
-kitty the original kitty-graphics path is used unchanged.
+ani-tui is one Python script. It uses the standard library and these programs:
 
+| Program | Purpose |
+| :--- | :--- |
+| `python3` 3.8+ | Runs the app |
+| `mpv` | Playback |
+| `fzf` | Menus and previews |
+| `ani-cli` and/or `toru` | Stream sources |
+| `kitty` | Optional. High-resolution covers and in-terminal video |
+| `chafa` | Optional. ANSI covers on terminals without kitty graphics |
+| `Pillow` | Optional. 2x titles in kitty fzf previews |
 
-### System dependencies
-- **Required**: `python3`, `ani-cli` (and/or `toru`), `mpv`, `fzf`
-- **Recommended**: `kitty` (for high-res covers, 2× titles, and in-terminal video), `chafa`, `Pillow`
+No `pip install` is required for the app itself. `requirements.txt` only lists Pillow for the optional kitty title rendering.
 
-#### Arch Linux
+### Arch Linux
+
 ```bash
-sudo pacman -S python python-pillow mpv fzf chafa kitty
+sudo pacman -S python mpv fzf chafa kitty
 ```
-*(Install `ani-cli` and/or `toru` from the AUR.)*
 
-#### Fedora
+Install `ani-cli` and/or `toru` from the AUR.
+
+### Fedora
+
 ```bash
-sudo dnf install python3 python3-pillow mpv fzf chafa kitty
+sudo dnf install python3 mpv fzf chafa kitty
 ```
-*(Enable RPM Fusion if `mpv` is not in your default repos, and install `ani-cli` from Copr/source.)*
 
-#### Ubuntu / Debian
+Enable RPM Fusion if `mpv` is missing, then install `ani-cli` from Copr or source.
+
+### Ubuntu / Debian
+
 ```bash
-sudo apt install python3 python3-pil mpv fzf chafa kitty
+sudo apt install python3 mpv fzf chafa kitty
 ```
-*(Install `ani-cli` from its GitHub repository.)*
 
-#### macOS (Homebrew)
+Install `ani-cli` from its GitHub repository.
+
+### macOS
+
 ```bash
 brew install python mpv fzf chafa ani-cli
 brew install --cask kitty
-pip3 install -r requirements.txt
 ```
 
-## Installation
+## Install
 
 ```bash
 git clone https://github.com/Yonazahran-YMR/yons-ani-tui.git
@@ -54,71 +70,87 @@ cd yons-ani-tui
 ./install.sh
 ```
 
-Or manually:
+Or copy the script yourself:
+
 ```bash
 install -Dm755 ani-tui ~/.local/bin/ani-tui
 ```
-Make sure `~/.local/bin` is in your `PATH`, then run:
+
+Make sure `~/.local/bin` is in `PATH`, then run:
+
 ```bash
 ani-tui
 ```
 
-## Keybindings
+Release archives are available on the [Releases](https://github.com/Yonazahran-YMR/yons-ani-tui/releases) page.
+
+## Keys
 
 | Key | Action |
 | :--- | :--- |
-| `↑` / `↓` or `j` / `k` | Navigate watchlist |
-| `J` / `K` or `PgUp` / `PgDn` | Scroll synopsis |
-| `←` / `→` or `Tab` | Switch `ALL` / `RECENT` tab |
-| `Enter` | Play selected anime (choose `SUB` / `DUB` / `TORRENT`, quality, and player mode) |
-| `a` | Add anime to watchlist |
-| `e` | Edit selected entry |
-| `d` | Delete selected entry |
-| `i` | Fetch/refresh AniList info |
-| `/` | Filter watchlist |
-| `s` | Open Settings (name, accent color, subtitles, covers). `n` works too |
+| `↑` / `↓` or `j` / `k` | Move through the watchlist |
+| `J` / `K` or `PgUp` / `PgDn` | Scroll the synopsis |
+| `←` / `→` or `Tab` | Switch between ALL and RECENT |
+| `Enter` | Play the selected anime |
+| `a` | Add an anime |
+| `e` | Edit the selected entry |
+| `d` | Delete the selected entry |
+| `i` | Fetch or refresh AniList info |
+| `/` | Filter the watchlist |
+| `s` | Open Settings (`n` also works) |
 | `q` | Quit |
+
+On the play screen, choose SUB, DUB or TORRENT, then pick quality and player mode.
+
+## Settings
+
+Press `s` to open Settings. It edits the same values as `watchlist.json`, without hand-editing the file.
+
+| Setting | What it does |
+| :--- | :--- |
+| Name | Banner text in the top-left. Up to 14 characters, shortened automatically so it does not hit the status box |
+| Accent | Color for the banner, selection and active highlights. Pick from a 12 x 6 color grid or type a `#RRGGBB` value |
+| Language | Subtitle language: English, Indonesian or Off |
+| Delay | Default subtitle delay |
+| Covers | Show or hide cover art |
+
+Quality and player mode stay in the play dialog, so there is only one place to set them.
 
 ## Configuration
 
-Watchlist and settings are stored in `$XDG_CONFIG_HOME/ani-tui/watchlist.json` (defaults to `~/.config/ani-tui/watchlist.json`). Cached covers and episode metadata are stored in `$XDG_CACHE_HOME/ani-tui` (defaults to `~/.cache/ani-tui`).
-
-Settings that can be changed in that file:
+Watchlist and settings live in `$XDG_CONFIG_HOME/ani-tui/watchlist.json`, which defaults to `~/.config/ani-tui/watchlist.json`. Covers, metadata and subtitle caches go under `$XDG_CACHE_HOME/ani-tui`, defaulting to `~/.cache/ani-tui`.
 
 | Key | Default | Meaning |
 | :--- | :--- | :--- |
-| `app_name` | `SCHERMITZ` | Name in the top-left banner (`<NAME>'S ANI TUI`); max 14 chars, auto-truncated to avoid the status box. Edit in Settings |
-| `accent` | `#FFFFFF` | Accent color for banner, selection and active highlights. Any `#RRGGBB`; pick from presets or type hex in Settings |
+| `app_name` | `SCHERMITZ` | Banner name, up to 14 characters |
+| `accent` | `#FFFFFF` | Highlight color as a hex value |
 | `covers` | `true` | Show cover art in the details pane |
-| `subtitle_lang` | `eng` | `eng` (embedded English), `ind` (Indonesian auto, mpv only), `off` |
+| `subtitle_lang` | `eng` | `eng`, `ind` or `off` |
 | `sub_delay` | `0.0` | Default subtitle delay in seconds |
-| `quality` | `best` | Last selected stream quality (set from the play dialog) |
-| `player_mode` | `TERM` on kitty, `WINDOW` elsewhere | Last selected playback mode (set from the play dialog) |
+| `quality` | `best` | Last selected stream quality |
+| `player_mode` | `TERM` on kitty, `WINDOW` elsewhere | Last selected player mode |
 
-Settings screen (`s`) edits name, accent, subtitles and covers without touching the JSON.
-The accent picker is a Photoshop-style grid (12 hues x 5 shades plus grayscale)
-with a custom `#RRGGBB` option. It uses the same dark theme; the accent only
-recolors highlights, not the layout. Quality and player mode stay in the play
-dialog so there is only one place to set them.
+## Subtitles
 
-### Subtitles
+English is the default. ani-tui uses the English softsub that comes with the stream, so playback behaves the same as before.
 
-Default is `eng`: the embedded English softsub from the stream, exactly like before.
-Choosing `ind` makes ani-tui search Indonesian subtitles on OpenSubtitles, cache
-them under `~/.cache/ani-tui/subs/<anime-id>/<episode>.id.srt`, and attach them to
-mpv. If nothing matches, playback falls back to English. This works only with mpv
-(WINDOW/TERM/FULL modes); VLC and flatpak-mpv are not hooked yet.
+Choose `ind` in Settings to search for Indonesian subtitles on OpenSubtitles. ani-tui matches the title and episode, downloads the subtitle, caches it in `~/.cache/ani-tui/subs/<anime-id>/<episode>.id.srt`, and attaches it to mpv. If no match is found, playback falls back to English.
 
-If the Indonesian subtitle is out of sync, press `z` / `Z` in mpv to adjust the
-delay by 0.1s. The value is saved automatically per anime, so the next episode
-starts with the same sync. The `Delay` setting is the global default for titles
-that have no saved adjustment.
+Indonesian subtitles are attached only in mpv playback (TERM, FULL and WINDOW). VLC, flatpak mpv and the toru mode are not wired yet.
 
-The lookup uses OpenSubtitles' legacy public endpoint (no API key, no account).
-It is unofficial and can rate-limit or change; subtitles are fetched at runtime and
-never bundled with the release.
+If the subtitle runs late or early, press `z` or `Z` in mpv. Each press moves the delay by 0.1 seconds, and the value is saved per anime. The next episode starts with the same offset. The Delay setting is the global default for titles without a saved value.
 
-On terminals without Kitty graphics, covers are rendered with `chafa` in 256 colors
-(half-block symbols, full-color ANSI). If the terminal only has 8/16 colors, chafa
-drops to that palette; the monochrome block fallback is still used when `chafa`
-is missing.
+The lookup uses OpenSubtitles' legacy public endpoint. It needs no API key and no account, but it is unofficial and may rate-limit or change. Subtitles are downloaded at runtime and are not bundled with ani-tui.
+
+## Notes
+
+- On terminals without kitty graphics, covers need `chafa`. Without it, the details pane shows a placeholder.
+- Not every title has an Indonesian subtitle. The fallback is the embedded English subtitle.
+- The Indonesian subtitle search sends the anime title and episode number to OpenSubtitles.
+- kitty and non-kitty terminals share the same watchlist and settings.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+ani-tui builds on [ani-cli](https://github.com/pystardust/ani-cli), [toru](https://github.com/sweetbbak/toru), [AniList](https://anilist.co) and [OpenSubtitles](https://www.opensubtitles.org).
