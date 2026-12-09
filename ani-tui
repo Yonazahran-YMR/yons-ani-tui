@@ -52,6 +52,27 @@ _KITTY_CACHE = {}
 def ensure_dirs():
     os.makedirs(CONFIG_DIR, exist_ok=True)
     os.makedirs(COVER_DIR, exist_ok=True)
+    _ensure_wrappers()
+
+
+def _ensure_wrappers():
+    self_bin = os.path.realpath(__file__)
+    fzf_bin_dir = os.path.join(CACHE_DIR, "bin")
+    try:
+        os.makedirs(fzf_bin_dir, exist_ok=True)
+    except Exception:
+        return
+    for link_path in (os.path.join(fzf_bin_dir, "fzf"), os.path.join(CACHE_DIR, "ani-tui-mpv")):
+        try:
+            if os.path.islink(link_path):
+                if os.path.realpath(link_path) == self_bin:
+                    continue
+                os.unlink(link_path)
+            elif os.path.exists(link_path):
+                continue
+            os.symlink(self_bin, link_path)
+        except Exception:
+            pass
 
 
 def sort_items(data):
