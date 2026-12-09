@@ -71,8 +71,22 @@ ani-tui
 | `d` | Delete selected entry |
 | `i` | Fetch/refresh AniList info |
 | `/` | Filter watchlist |
+| `n` | Rename the banner (max length follows terminal width, hard cap 14) |
 | `q` | Quit |
 
 ## Configuration
 
 Watchlist and settings are stored in `$XDG_CONFIG_HOME/ani-tui/watchlist.json` (defaults to `~/.config/ani-tui/watchlist.json`). Cached covers and episode metadata are stored in `$XDG_CACHE_HOME/ani-tui` (defaults to `~/.cache/ani-tui`).
+
+Settings that can be changed in that file:
+
+| Key | Default | Meaning |
+| :--- | :--- | :--- |
+| `app_name` | `SCHERMITZ` | Name in the top-left banner (`<NAME>'S ANI TUI`); max 14 chars, auto-truncated to avoid the status box. Also editable in-app with `n` |
+| `quality` | `best` | Last selected stream quality |
+| `player_mode` | `TERM` on kitty, `WINDOW` elsewhere | Last selected playback mode |
+
+On terminals without Kitty graphics, covers are rendered with `chafa` in 256 colors
+(half-block symbols, full-color ANSI). If the terminal only has 8/16 colors, chafa
+drops to that palette; the monochrome block fallback is still used when `chafa`
+is missing.

@@ -29,6 +29,101 @@ BANNER = [
     "▀▀▀ ▀▀▀ ▀ ▀ ▀▀▀ ▀ ▀ ▀   ▀ ▀▀▀  ▀  ▀▀▀   ▀▀▀   ▀ ▀ ▀  ▀ ▀▀▀    ▀  ▀▀▀ ▀▀▀",
 ]
 
+# 3-row block font, same proportions as BANNER
+BLOCK_FONT = {
+    "A": ("█▀█", "█▀█", "▀ ▀"),
+    "B": ("█▀▄", "█▀▄", "▀▀ "),
+    "C": ("█▀▀", "█  ", "▀▀▀"),
+    "D": ("█▀▄", "█ █", "▀▀ "),
+    "E": ("█▀▀", "█▀▀", "▀▀▀"),
+    "F": ("█▀▀", "█▀▀", "▀  "),
+    "G": ("█▀▀", "█ ▄", "▀▀▀"),
+    "H": ("█ █", "█▀█", "▀ ▀"),
+    "I": ("▀█▀", " █ ", "▀▀▀"),
+    "J": (" █▀", " █ ", "▀▀ "),
+    "K": ("█ █", "█▀▄", "▀ ▀"),
+    "L": ("█  ", "█  ", "▀▀▀"),
+    "M": ("█▀▄▀█", "█ ▀ █", "▀   ▀"),
+    "N": ("█▄ █", "█ ▀█", "▀  ▀"),
+    "O": ("█▀█", "█ █", "▀▀▀"),
+    "P": ("█▀█", "█▀▀", "▀  "),
+    "Q": ("█▀█", "█ █", "▀▀▄"),
+    "R": ("█▀█", "█▀▄", "▀ ▀"),
+    "S": ("█▀▀", "▀▀█", "▀▀▀"),
+    "T": ("▀█▀", " █ ", " ▀ "),
+    "U": ("█ █", "█ █", "▀▀▀"),
+    "V": ("█ █", "█ █", " ▀ "),
+    "W": ("█   █", "█ ▄ █", " ▀ ▀ "),
+    "X": ("█ █", " █ ", "▀ ▀"),
+    "Y": ("█ █", " █ ", " ▀ "),
+    "Z": ("▀▀█", "▄▀ ", "▀▀▀"),
+    "0": ("█▀█", "█ █", "▀▀▀"),
+    "1": ("▀█ ", " █ ", "▀▀▀"),
+    "2": ("▀▀█", "▄▀ ", "▀▀▀"),
+    "3": ("▀▀█", " ▀█", "▀▀▀"),
+    "4": ("█ █", "▀▀█", "  ▀"),
+    "5": ("█▀▀", "▀▀█", "▀▀▀"),
+    "6": ("█  ", "█▀█", "▀▀▀"),
+    "7": ("▀▀█", " █ ", " ▀ "),
+    "8": ("█▀█", "█▀█", "▀▀▀"),
+    "9": ("█▀█", "▀▀█", "▀▀▀"),
+    "'": ("▀", " ", " "),
+    " ": (" ", " ", " "),
+    "-": ("   ", "▀▀▀", "   "),
+    ".": (" ", " ", "▄"),
+    "!": ("█", "█", "▀"),
+    "&": ("█▀█", "█▄▀", "▀ ▀"),
+}
+
+
+def banner_text(name):
+    name = name.strip().upper()
+    suffix = "'" if name.endswith("S") else "'S"
+    return f"{name}{suffix} ANI TUI"
+
+
+def build_banner(name):
+    text = banner_text(name)
+    rows = ["", "", ""]
+    for char in text:
+        glyph = BLOCK_FONT.get(char, BLOCK_FONT[" "])
+        for i in range(3):
+            rows[i] += glyph[i] + " "
+    return [row.rstrip() for row in rows]
+
+
+def status_geometry(max_x):
+    status_w = 35
+    show = max_x >= 80 + status_w + 2
+    sx = max_x - status_w - 2 if show else 0
+    avail = (sx - 4) if show else max_x - 4
+    return show, sx, avail
+
+
+def fit_banner(name, avail):
+    name = (name or "").strip()
+    if not name:
+        return BANNER
+    banner = build_banner(name)
+    if max(len(line) for line in banner) <= avail:
+        return banner
+    trimmed = name
+    while trimmed:
+        trimmed = trimmed[:-1]
+        if not trimmed:
+            break
+        banner = build_banner(trimmed)
+        if max(len(line) for line in banner) <= avail:
+            return banner
+    return [banner_text(name)[: max(10, avail)]]
+
+
+def max_name_len(max_x):
+    _, _, avail = status_geometry(max_x)
+    base = max(len(line) for line in build_banner(""))
+    return max(3, min(14, (avail - base) // 4))
+
+
 TABS = ["ALL", "RECENT"]
 
 MODES = [
@@ -109,6 +204,7 @@ def load_watchlist():
             data.setdefault("recent", [])
             data.setdefault("quality", "best")
             data.setdefault("player_mode", "TERM" if _is_kitty_term() else "WINDOW")
+            data.setdefault("app_name", "SCHERMITZ")
             sort_items(data)
             return data
         except Exception:
@@ -118,6 +214,7 @@ def load_watchlist():
         "recent": [],
         "quality": "best",
         "player_mode": "TERM" if _is_kitty_term() else "WINDOW",
+        "app_name": "SCHERMITZ",
     }
     sort_items(data)
     save_watchlist(data)
@@ -173,7 +270,7 @@ def draw_box(win, y, x, h, w, title="", highlight=False):
         safe_addstr(win, y, x + 2, f" {title} ", t_attr)
 
 
-def prompt_input(stdscr, y, x, width, label, initial=""):
+def prompt_input(stdscr, y, x, width, label, initial="", maxlen=None):
     clear_kitty_images()
     curses.curs_set(1)
     stdscr.timeout(-1)
@@ -227,11 +324,36 @@ def prompt_input(stdscr, y, x, width, label, initial=""):
                 pos = len(buf)
                 continue
             if isinstance(ch, str) and ch.isprintable():
+                if maxlen is not None and len(buf) >= maxlen:
+                    continue
                 buf.insert(pos, ch)
                 pos += 1
     finally:
         curses.curs_set(0)
         stdscr.timeout(150)
+
+
+def rename_app(stdscr, data, state):
+    max_y, max_x = stdscr.getmaxyx()
+    limit = max_name_len(max_x)
+    current = (data.get("app_name") or "").strip()
+    name = prompt_input(
+        stdscr,
+        max_y - 2,
+        2,
+        min(max_x - 4, 90),
+        f"Name (max {limit})",
+        "",
+        maxlen=limit,
+    )
+    if name is None:
+        return
+    name = name.strip().upper()
+    if not name:
+        return
+    data["app_name"] = name
+    save_watchlist(data)
+    state["msg"] = f"Banner name: {name}"
 
 
 def http_post_json(url, payload, timeout=5):
@@ -566,6 +688,71 @@ def render_cover_lines(meta, w, h):
     return []
 
 
+_COVER_ANSI = {}
+_CURSOR_RE = re.compile(r"\x1b\[\?[0-9;]*[A-Za-z]")
+
+
+def render_cover_ansi(meta, w, h, colors):
+    path = cover_path_for(meta)
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return []
+    if w < 8 or h < 4 or not which("chafa"):
+        return []
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        return []
+    key = (path, stamp, w, h, colors)
+    if key in _COVER_ANSI:
+        return _COVER_ANSI[key]
+    cmd = [
+        "chafa", "--probe=off", f"--size={w}x{h}", "--format=symbols",
+        f"--colors={colors}", "--symbols=half", "--dither=none", path,
+    ]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+        if r.returncode == 0 and r.stdout:
+            text = _CURSOR_RE.sub("", r.stdout.decode("utf-8", errors="replace"))
+            lines = [line for line in text.splitlines() if line][:h]
+            if len(_COVER_ANSI) > 32:
+                _COVER_ANSI.clear()
+            _COVER_ANSI[key] = lines
+            return lines
+    except Exception:
+        return []
+    return []
+
+
+def emit_ansi_cover(stdscr, state, cover):
+    prev = state.get("ansi_rect")
+    cur = tuple(cover[:4]) if cover else None
+    sig = (cur, hash(tuple(cover[4]))) if cover else None
+    if sig == state.get("ansi_sig"):
+        return
+    state["ansi_sig"] = sig
+    chunks = []
+    if prev and prev != cur:
+        py, px, pw, ph = prev
+        for i in range(ph):
+            chunks.append(f"\x1b[{py + i + 1};{px + 1}H" + " " * pw)
+    if cover:
+        y, x, w, h, lines = cover
+        for i, line in enumerate(lines[:h]):
+            chunks.append(f"\x1b[{y + i + 1};{x + 1}H" + line)
+    if chunks:
+        try:
+            cy, cx = stdscr.getyx()
+            max_h, max_w = stdscr.getmaxyx()
+            if cy >= max_h - 1 and cx >= max_w - 1:
+                cx = max(0, max_w - 2)
+            chunks.append(f"\x1b[{cy + 1};{cx + 1}H")
+            sys.stdout.write("".join(chunks))
+            sys.stdout.flush()
+        except Exception:
+            pass
+    state["ansi_rect"] = cur
+
+
 def recommend_mode(meta):
     if not meta:
         return "ani", "Recommended: SUB. Use TORRENT for Blu-rays/OVAs/movies."
@@ -858,6 +1045,27 @@ def _emit_preview_cover(meta, w=28, h=15):
     return 0, 0
 
 
+def _emit_preview_cover_symbols(meta, w=22, h=16):
+    if not meta or supports_kitty_graphics() or not which("chafa"):
+        return 0, 0
+    cpath = ensure_cover(meta)
+    if not cpath or not os.path.exists(cpath) or os.path.getsize(cpath) == 0:
+        return 0, 0
+    cmd = ["chafa", "--probe=off", f"--size={w}x{h}", "--format=symbols", "--colors=256",
+           "--symbols=half", "--dither=none", cpath]
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+        if r.returncode == 0 and r.stdout:
+            data = r.stdout.decode("utf-8", errors="replace")
+            data = re.sub(r"\x1b\[\?[0-9;]*[A-Za-z]", "", data)
+            sys.stdout.write(data)
+            sys.stdout.flush()
+            return w, h
+    except Exception:
+        pass
+    return 0, 0
+
+
 def _layout_beside_cover(lines, cw, ch):
     if cw <= 0 or ch <= 0:
         return lines
@@ -908,6 +1116,8 @@ def preview_anime(raw_line):
     cw, ch, t_rows = _emit_preview_cover_and_title(meta, width, w=28, h=15)
     if cw == 0:
         cw, ch = _emit_preview_cover(meta, w=28, h=15)
+    if cw == 0:
+        cw, ch = _emit_preview_cover_symbols(meta, w=22, h=16)
     side_w = max(20, width - (cw + 3)) if cw > 0 else width
     meta_lines = _format_preview_meta(meta, side_w, include_synopsis=False, skip_title_rows=t_rows)
     out = _layout_beside_cover(meta_lines, cw, ch)
@@ -956,6 +1166,8 @@ def preview_ep(raw_line):
     cw, ch, t_rows = _emit_preview_cover_and_title(meta, width, w=28, h=15) if meta else (0, 0, 0)
     if meta and cw == 0:
         cw, ch = _emit_preview_cover(meta, w=28, h=15)
+    if meta and cw == 0:
+        cw, ch = _emit_preview_cover_symbols(meta, w=22, h=16)
     side_w = max(20, width - (cw + 3)) if cw > 0 else width
 
     meta_lines = _format_preview_meta(meta, side_w, include_synopsis=False, skip_title_rows=t_rows) if meta else []
@@ -1277,7 +1489,7 @@ def run_action(stdscr, mode, item, data, quality="best", player_mode="TERM"):
 
 
 def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading=False):
-    """Draw the right-hand DETAILS pane and return (desired_kitty_img, max_syn_scroll, kitty_titles)."""
+    """Draw the right-hand DETAILS pane and return (kitty_img, ansi_cover, max_syn_scroll, kitty_titles)."""
     draw_box(stdscr, win_y, win_x, win_h, win_w, "DETAILS", highlight=False)
     inner_x = win_x + 2
     inner_w = max(12, win_w - 4)
@@ -1285,14 +1497,15 @@ def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading
     if not item:
         safe_addstr(stdscr, y, inner_x, "No anime selected.", curses.A_DIM)
         safe_addstr(stdscr, y + 2, inner_x, "Press [a] to add a title.", curses.A_DIM)
-        return None, 0, []
+        return None, None, 0, []
 
     meta = item.get("meta") or {}
     title = item.get("title") or item.get("query") or "(untitled)"
-    cover_w = min(32, max(18, int(inner_w * 0.36)))
-    cover_h = min(16, max(8, (win_h - 8) // 2 + 3))
+    cover_h = max(8, min(20, win_h - 11))
+    cover_w = max(14, min(30, int(cover_h * 1.35), inner_w - 40))
 
     kitty_img = None
+    ansi_cover = None
     cover_path = cover_path_for(meta) if meta else None
     has_cover_file = bool(cover_path and os.path.exists(cover_path) and os.path.getsize(cover_path) > 0)
     use_kitty = supports_kitty_graphics() and has_cover_file and which("chafa")
@@ -1308,29 +1521,37 @@ def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading
         if actual_cover_h >= 4:
             kitty_img = (cover_path, y, inner_x, cover_w, actual_cover_h)
     else:
-        cover_lines = render_cover_lines(meta, cover_w, cover_h) if meta else []
-        if cover_lines:
-            for i, line in enumerate(cover_lines):
-                yy = y + i
-                if yy >= win_y + win_h - 2:
-                    break
-                safe_addstr(stdscr, yy, inner_x, line[:cover_w], curses.A_DIM)
-            actual_cover_h = len(cover_lines)
+        color_depth = 256 if curses.COLORS >= 256 else (16 if curses.COLORS >= 16 else 8)
+        ansi_lines = render_cover_ansi(meta, cover_w, cover_h, color_depth) if meta else []
+        if ansi_lines:
+            actual_cover_h = min(len(ansi_lines), max(0, (win_y + win_h - 2) - y))
+            for i in range(actual_cover_h):
+                safe_addstr(stdscr, y + i, inner_x, " " * cover_w, curses.A_NORMAL)
+            ansi_cover = (y, inner_x, cover_w, actual_cover_h, ansi_lines)
         else:
-            ph_h = min(8, max(6, cover_h))
-            for i in range(ph_h):
-                yy = y + i
-                if yy >= win_y + win_h - 2:
-                    break
-                if i == 0 or i == ph_h - 1:
-                    safe_addstr(stdscr, yy, inner_x, "+" + "-" * (cover_w - 2) + "+", curses.A_DIM)
-                elif i == ph_h // 2:
-                    msg = "loading..." if loading else ("no cover" if meta else "no info")
-                    pad = max(0, (cover_w - 2 - len(msg)) // 2)
-                    safe_addstr(stdscr, yy, inner_x, "|" + " " * pad + msg + " " * (cover_w - 2 - pad - len(msg)) + "|", curses.A_DIM)
-                else:
-                    safe_addstr(stdscr, yy, inner_x, "|" + " " * (cover_w - 2) + "|", curses.A_DIM)
-            actual_cover_h = ph_h
+            cover_lines = render_cover_lines(meta, cover_w, cover_h) if meta else []
+            if cover_lines:
+                for i, line in enumerate(cover_lines):
+                    yy = y + i
+                    if yy >= win_y + win_h - 2:
+                        break
+                    safe_addstr(stdscr, yy, inner_x, line[:cover_w], curses.A_DIM)
+                actual_cover_h = len(cover_lines)
+            else:
+                ph_h = min(8, max(6, cover_h))
+                for i in range(ph_h):
+                    yy = y + i
+                    if yy >= win_y + win_h - 2:
+                        break
+                    if i == 0 or i == ph_h - 1:
+                        safe_addstr(stdscr, yy, inner_x, "+" + "-" * (cover_w - 2) + "+", curses.A_DIM)
+                    elif i == ph_h // 2:
+                        msg = "loading..." if loading else ("no cover" if meta else "no info")
+                        pad = max(0, (cover_w - 2 - len(msg)) // 2)
+                        safe_addstr(stdscr, yy, inner_x, "|" + " " * pad + msg + " " * (cover_w - 2 - pad - len(msg)) + "|", curses.A_DIM)
+                    else:
+                        safe_addstr(stdscr, yy, inner_x, "|" + " " * (cover_w - 2) + "|", curses.A_DIM)
+                actual_cover_h = ph_h
 
     info_x = inner_x + cover_w + 3
     info_w = max(10, inner_w - (cover_w + 3))
@@ -1422,7 +1643,7 @@ def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading
             safe_addstr(stdscr, syn_y, inner_x, line[:inner_w], curses.A_NORMAL)
             syn_y += 1
 
-    return kitty_img, max_scroll, kitty_titles
+    return kitty_img, ansi_cover, max_scroll, kitty_titles
 
 
 def pick_mode(stdscr, item, data):
@@ -1568,17 +1789,18 @@ def draw(stdscr, state):
     if max_y < 20 or max_x < 78:
         clear_kitty_images()
         state["last_img_state"] = None
+        state["ansi_sig"] = None
         safe_addstr(stdscr, 0, 0, "Please resize terminal window (min 78x20)...")
         stdscr.refresh()
         return
 
-    for idx, line in enumerate(BANNER):
-        if len(line) < max_x - 2:
-            safe_addstr(stdscr, 1 + idx, 2, line, curses.A_BOLD)
+    show_status, sx, avail = status_geometry(max_x)
+    app_name = (state["data"].get("app_name") or "").strip()
+    for idx, line in enumerate(fit_banner(app_name, avail)):
+        safe_addstr(stdscr, 1 + idx, 2, line[: max(10, avail)], curses.A_BOLD)
 
     status_w = 35
-    if max_x >= 80 + status_w + 2:
-        sx = max_x - status_w - 2
+    if show_status:
         draw_box(stdscr, 1, sx, 5, status_w, "STATUS")
         ani_ok = bool(which("ani-cli"))
         toru_ok = bool(which("toru"))
@@ -1654,7 +1876,7 @@ def draw(stdscr, state):
             safe_addstr(stdscr, list_y + 1 + i, 4, label, attr)
 
     loading = bool(state.get("loading_key")) and cur and ((cur.get("query") or cur.get("title") or "").strip().lower() == state.get("loading_key"))
-    desired_img, max_syn_scroll, kitty_titles = draw_details(
+    desired_img, ansi_cover, max_syn_scroll, kitty_titles = draw_details(
         stdscr, top_y, right_x, right_h, right_w, cur, syn_scroll=state["syn_scroll"], loading=loading
     )
     state["max_syn_scroll"] = max_syn_scroll
@@ -1667,11 +1889,19 @@ def draw(stdscr, state):
 
     if state["input_mode"] == "search":
         footer = f" Filter: {state['input_buf']}_   [ENTER: Lock | ESC: Clear] "
+        hint = ""
     else:
         footer = " [↑/↓] Nav  [J/K] Scroll  [←/→] Tab  [Enter] Play  [a] Add  [e] Edit  [d] Del  [i] Info  [/] Filter  [q] Quit "
+        hint = " [n] Name "
     safe_addstr(stdscr, max_y - 1, 2, " " * (max_x - 4), curses.A_REVERSE)
-    safe_addstr(stdscr, max_y - 1, 2, footer[:max_x - 4], curses.A_REVERSE)
+    if hint:
+        hint_x = max(4, max_x - len(hint) - 2)
+        safe_addstr(stdscr, max_y - 1, 2, footer[: max(0, hint_x - 3)], curses.A_REVERSE)
+        safe_addstr(stdscr, max_y - 1, hint_x, hint, curses.A_REVERSE | curses.A_BOLD)
+    else:
+        safe_addstr(stdscr, max_y - 1, 2, footer[:max_x - 4], curses.A_REVERSE)
     stdscr.refresh()
+    emit_ansi_cover(stdscr, state, ansi_cover)
 
     # Render Kitty OSC 66 2x title text after curses refresh
     if kitty_titles:
@@ -1701,6 +1931,7 @@ def draw(stdscr, state):
 def add_anime(stdscr, data, state):
     max_y, max_x = stdscr.getmaxyx()
     state["last_img_state"] = None
+    state["ansi_sig"] = None
     q = prompt_input(stdscr, max_y - 2, 2, min(max_x - 4, 90), "Add anime")
     if not q:
         return
@@ -1853,6 +2084,7 @@ def main(stdscr):
                 if cur and TABS[state["tab_idx"]] == "ALL":
                     max_y, max_x = stdscr.getmaxyx()
                     state["last_img_state"] = None
+                    state["ansi_sig"] = None
                     new_title = prompt_input(stdscr, max_y - 2, 2, min(max_x - 4, 90), "Title", cur.get("title", ""))
                     if new_title and new_title != cur.get("title"):
                         cur["title"] = new_title
@@ -1890,19 +2122,24 @@ def main(stdscr):
             elif ch == ord("/"):
                 state["input_mode"] = "search"
                 state["input_buf"] = state["search_query"]
+            elif ch == ord("n"):
+                rename_app(stdscr, data, state)
             elif ch in (10, 13, curses.KEY_ENTER):
                 if cur:
                     if not cur.get("meta"):
                         start_fetch(state, cur, force=False)
                     state["last_img_state"] = None
+                    state["ansi_sig"] = None
                     chosen, qual, pmode = pick_mode(stdscr, cur, data)
                     if chosen:
                         run_action(stdscr, chosen, cur, data, quality=qual, player_mode=pmode)
                     state["last_img_state"] = None
+                    state["ansi_sig"] = None
                 else:
                     add_anime(stdscr, data, state)
             elif ch == curses.KEY_RESIZE:
                 state["last_img_state"] = None
+                state["ansi_sig"] = None
             else:
                 if not state.get("loading_key"):
                     state["msg"] = ""
