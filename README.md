@@ -71,7 +71,7 @@ ani-tui
 | `d` | Delete selected entry |
 | `i` | Fetch/refresh AniList info |
 | `/` | Filter watchlist |
-| `s` | Open Settings (name, accent color, quality, player, covers). `n` works too |
+| `s` | Open Settings (name, accent color, covers). `n` works too |
 | `q` | Quit |
 
 ## Configuration
@@ -85,11 +85,14 @@ Settings that can be changed in that file:
 | `app_name` | `SCHERMITZ` | Name in the top-left banner (`<NAME>'S ANI TUI`); max 14 chars, auto-truncated to avoid the status box. Edit in Settings |
 | `accent` | `#FFFFFF` | Accent color for banner, selection and active highlights. Any `#RRGGBB`; pick from presets or type hex in Settings |
 | `covers` | `true` | Show cover art in the details pane |
-| `quality` | `best` | Last selected stream quality |
-| `player_mode` | `TERM` on kitty, `WINDOW` elsewhere | Last selected playback mode |
+| `quality` | `best` | Last selected stream quality (set from the play dialog) |
+| `player_mode` | `TERM` on kitty, `WINDOW` elsewhere | Last selected playback mode (set from the play dialog) |
 
-Settings screen (`s`) edits all of the above without touching the JSON. It uses
-the same dark theme; the accent only recolors highlights, not the layout.
+Settings screen (`s`) edits name, accent and covers without touching the JSON.
+The accent picker is a Photoshop-style grid (12 hues x 5 shades plus grayscale)
+with a custom `#RRGGBB` option. It uses the same dark theme; the accent only
+recolors highlights, not the layout. Quality and player mode stay in the play
+dialog so there is only one place to set them.
 
 On terminals without Kitty graphics, covers are rendered with `chafa` in 256 colors
 (half-block symbols, full-color ANSI). If the terminal only has 8/16 colors, chafa

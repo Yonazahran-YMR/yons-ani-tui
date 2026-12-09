@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import colorsys
 import curses
 import fcntl
 import json
@@ -198,11 +199,12 @@ def apply_accent(hexv):
 def init_palette_pairs():
     if not curses.has_colors():
         return
-    for i, (_, hexv) in enumerate(ACCENT_PRESETS):
-        try:
-            curses.init_pair(31 + i, nearest_color(hexv), -1)
-        except curses.error:
-            pass
+    for r, row in enumerate(COLOR_GRID):
+        for c, hexv in enumerate(row):
+            try:
+                curses.init_pair(50 + r * 12 + c, nearest_color(hexv), -1)
+            except curses.error:
+                pass
 
 
 TABS = ["ALL", "RECENT"]
@@ -217,18 +219,27 @@ QUALITIES = ["best", "1080p", "720p", "480p", "360p"]
 PLAYER_MODES = ["TERM", "FULL", "WINDOW"]
 
 DEFAULT_ACCENT = "#FFFFFF"
-ACCENT_PRESETS = [
-    ("Mint", "#7FE3B8"),
-    ("Sky", "#6FA8E3"),
-    ("Lavender", "#B8A6F0"),
-    ("Rose", "#E88FA6"),
-    ("Amber", "#E3B87F"),
-    ("Lime", "#A6E37F"),
-    ("Coral", "#E38F7F"),
-    ("Teal", "#6FD6D6"),
-    ("Yellow", "#E3D66F"),
-    ("White", "#E6EDF5"),
-]
+
+
+def _hsv_hex(h, sat, val):
+    r, g, b = colorsys.hsv_to_rgb(h, sat, val)
+    return "#%02X%02X%02X" % (round(r * 255), round(g * 255), round(b * 255))
+
+
+def _build_color_grid():
+    rows = []
+    for sat, val in ((0.30, 1.0), (0.62, 1.0), (1.0, 0.95), (1.0, 0.72), (1.0, 0.50)):
+        rows.append([_hsv_hex(col / 12.0, sat, val) for col in range(12)])
+    gray = []
+    for i in range(12):
+        v = 0.06 + i * (0.94 / 11)
+        c = round(v * 255)
+        gray.append("#%02X%02X%02X" % (c, c, c))
+    rows.append(gray)
+    return rows
+
+
+COLOR_GRID = _build_color_grid()
 
 DEFAULT_WATCHLIST = [
     {"title": "Sousou no Frieren", "query": "Sousou no Frieren", "mode": "ani", "note": "", "meta": None},
@@ -436,75 +447,78 @@ SETTINGS_ROWS = [
     ("section", "GENERAL"),
     ("name", "Name"),
     ("accent", "Accent"),
-    ("section", "PLAYBACK"),
-    ("quality", "Quality"),
-    ("player", "Player"),
     ("section", "APPEARANCE"),
     ("covers", "Covers"),
 ]
 
 
+def form_input_y(y, h, max_y):
+    iy = y + h
+    if iy > max_y - 2:
+        iy = max(0, y - 2)
+    return iy
+
+
 def color_screen(stdscr, current):
     stdscr.clear()
-    options = ACCENT_PRESETS + [("Custom hex…", None)]
-    cols = 2
-    sel = 0
+    cols = 12
+    rows = len(COLOR_GRID)
+    total = cols * rows
     cur = parse_hex(current)
-    for i, (_, hexv) in enumerate(options):
-        if hexv and cur == hexv:
+    sel = 0
+    for i in range(total):
+        if COLOR_GRID[i // cols][i % cols] == cur:
             sel = i
             break
     while True:
         max_y, max_x = stdscr.getmaxyx()
         stdscr.erase()
-        w = max(48, min(max_x - 4, 62))
-        rows = (len(options) + cols - 1) // cols
-        h = min(max_y - 2, rows * 2 + 4)
+        w = min(max_x - 4, 76)
+        h = min(max_y - 2, rows + 6)
         x = max(1, (max_x - w) // 2)
         y = max(1, (max_y - h) // 2)
         draw_box(stdscr, y, x, h, w, "ACCENT COLOR", highlight=True)
-        colw = (w - 4) // cols
-        for i, (label, hexv) in enumerate(options):
-            r, c = divmod(i, cols)
-            row = y + 2 + r * 2
-            cx = x + 2 + c * colw
-            if row >= y + h - 2 or cx + colw > x + w - 2:
-                continue
-            active = i == sel
-            attr = (curses.color_pair(20) | curses.A_BOLD) if active else curses.A_NORMAL
-            safe_addstr(stdscr, row, cx, " " * (colw - 1), attr)
-            marker = "▶ " if active else "  "
-            if hexv:
-                safe_addstr(stdscr, row, cx, marker + "[", attr)
-                safe_addstr(stdscr, row, cx + 3, "██", curses.color_pair(31 + i))
-                safe_addstr(stdscr, row, cx + 5, "] " + f"{label:<9} {hexv}", attr)
-            else:
-                safe_addstr(stdscr, row, cx, marker + label, attr)
-        hint = " [↑/↓/←/→] Move   [Enter] Apply   [Esc] Back "
+        hexv = COLOR_GRID[sel // cols][sel % cols]
+        safe_addstr(stdscr, y + 1, x + 2, " Selected:", curses.A_DIM)
+        safe_addstr(stdscr, y + 1, x + 12, "██", curses.color_pair(50 + sel))
+        safe_addstr(stdscr, y + 1, x + 14, f" {hexv}", curses.A_BOLD)
+        gx = x + max(1, (w - cols * 6) // 2)
+        gy = y + 3
+        for r in range(rows):
+            for c in range(cols):
+                idx = r * cols + c
+                cx = gx + c * 6
+                active = idx == sel
+                marker = curses.A_BOLD if active else curses.A_DIM
+                safe_addstr(stdscr, gy + r, cx, "▶" if active else "[", marker)
+                safe_addstr(stdscr, gy + r, cx + 1, "████", curses.color_pair(50 + idx))
+                safe_addstr(stdscr, gy + r, cx + 5, "◀" if active else "]", marker)
+        hint = " [↑/↓/←/→] Move   [Enter] Apply   [h] Hex   [Esc] Back "
         safe_addstr(stdscr, y + h - 2, x + 2, hint[: w - 4], curses.A_REVERSE)
+        safe_addstr(stdscr, form_input_y(y, h, max_y), x + 2, " " * (w - 4), curses.A_NORMAL)
         stdscr.refresh()
         ch = stdscr.getch()
         if ch in (27, ord("q"), ord("b")):
             return None
-        if ch in (curses.KEY_UP, ord("k")):
-            sel = (sel - cols) % len(options)
-        elif ch in (curses.KEY_DOWN, ord("j")):
-            sel = (sel + cols) % len(options)
-        elif ch in (curses.KEY_LEFT, ord("h")):
-            sel = (sel - 1) % len(options)
+        if ch in (curses.KEY_LEFT, ord("h")):
+            if ch == ord("h"):
+                text = prompt_input(
+                    stdscr, form_input_y(y, h, max_y), x + 2, w - 4,
+                    "Hex (#RRGGBB)", "",
+                )
+                picked = parse_hex(text) if text else None
+                if picked:
+                    return picked
+                continue
+            sel = (sel // cols) * cols + (sel % cols - 1) % cols
         elif ch in (curses.KEY_RIGHT, ord("l")):
-            sel = (sel + 1) % len(options)
+            sel = (sel // cols) * cols + (sel % cols + 1) % cols
+        elif ch in (curses.KEY_UP, ord("k")):
+            sel = (sel - cols) % total
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            sel = (sel + cols) % total
         elif ch in (10, 13, curses.KEY_ENTER):
-            label, hexv = options[sel]
-            if hexv:
-                return hexv
-            text = prompt_input(
-                stdscr, max_y - 2, 2, min(max_x - 4, 60),
-                "Hex (#RRGGBB)", "",
-            )
-            picked = parse_hex(text) if text else None
-            if picked:
-                return picked
+            return COLOR_GRID[sel // cols][sel % cols]
 
 
 def settings_screen(stdscr, data, state):
@@ -518,7 +532,7 @@ def settings_screen(stdscr, data, state):
         max_y, max_x = stdscr.getmaxyx()
         stdscr.erase()
         w = max(40, min(max_x - 4, 78))
-        h = min(max_y - 2, 13)
+        h = min(max_y - 2, len(SETTINGS_ROWS) + 5)
         x = max(1, (max_x - w) // 2)
         y = max(1, (max_y - h) // 2)
         draw_box(stdscr, y, x, h, w, "SETTINGS", highlight=True)
@@ -541,21 +555,12 @@ def settings_screen(stdscr, data, state):
             elif kind == "accent":
                 safe_addstr(stdscr, row, vx, "██", curses.color_pair(21))
                 safe_addstr(stdscr, row, vx + 2, " " + (data.get("accent") or DEFAULT_ACCENT), attr)
-            elif kind == "quality":
-                safe_addstr(stdscr, row, vx, str(data.get("quality") or "best")[: w - 20], attr)
-            elif kind == "player":
-                pm = data.get("player_mode") or "WINDOW"
-                lbl = {
-                    "TERM": "TERM (in-terminal)",
-                    "FULL": "FULL (in-terminal)",
-                    "WINDOW": "WINDOW (external mpv)",
-                }.get(pm, pm)
-                safe_addstr(stdscr, row, vx, lbl[: w - 20], attr)
             elif kind == "covers":
                 safe_addstr(stdscr, row, vx, "ON" if data.get("covers", True) else "OFF", attr)
             row += 1
         hint = " [↑/↓] Move   [Enter] Change   [←/→] Adjust   [Esc] Back "
         safe_addstr(stdscr, y + h - 2, x + 2, hint[: w - 4], curses.A_REVERSE)
+        safe_addstr(stdscr, form_input_y(y, h, max_y), x + 2, " " * (w - 4), curses.A_NORMAL)
         stdscr.refresh()
         ch = stdscr.getch()
         if ch in (27, ord("q"), ord("b")):
@@ -573,7 +578,7 @@ def settings_screen(stdscr, data, state):
                 continue
             limit = max_name_len(max_x)
             name = prompt_input(
-                stdscr, max_y - 2, 2, min(max_x - 4, 90),
+                stdscr, form_input_y(y, h, max_y), x + 2, w - 4,
                 f"Name (max {limit})", "", maxlen=limit,
             )
             if name and name.strip():
@@ -587,16 +592,6 @@ def settings_screen(stdscr, data, state):
                 data["accent"] = picked
                 apply_accent(picked)
                 save_watchlist(data)
-        elif current == "quality":
-            step = -1 if ch == curses.KEY_LEFT else 1
-            idx = QUALITIES.index(data["quality"]) if data.get("quality") in QUALITIES else 0
-            data["quality"] = QUALITIES[(idx + step) % len(QUALITIES)]
-            save_watchlist(data)
-        elif current == "player":
-            step = -1 if ch == curses.KEY_LEFT else 1
-            idx = PLAYER_MODES.index(data["player_mode"]) if data.get("player_mode") in PLAYER_MODES else PLAYER_MODES.index("WINDOW")
-            data["player_mode"] = PLAYER_MODES[(idx + step) % len(PLAYER_MODES)]
-            save_watchlist(data)
         elif current == "covers":
             data["covers"] = not bool(data.get("covers", True))
             save_watchlist(data)
@@ -2181,13 +2176,14 @@ def draw(stdscr, state):
     else:
         full = " [↑/↓] Nav  [J/K] Scroll  [←/→] Tab  [Enter] Play  [a] Add  [e] Edit  [d] Del  [i] Info  [/] Filter  [q] Quit "
         compact = " [↑/↓] Nav  [Enter] Play  [a] Add  [/] Filter  [q] Quit "
-        hint = " [s] Settings "
-        footer = full if max_x >= len(full) + len(hint) + 6 else compact
+        hint = "  [s] Settings  "
+        footer = full if max_x >= len(full) + len(hint) + 8 else compact
     safe_addstr(stdscr, max_y - 1, 2, " " * (max_x - 4), curses.A_REVERSE)
     if hint:
-        hint_x = max(4, max_x - len(hint) - 2)
+        hint_x = max(4, max_x - len(hint) - 1)
         safe_addstr(stdscr, max_y - 1, 2, footer[: max(0, hint_x - 3)], curses.A_REVERSE)
-        safe_addstr(stdscr, max_y - 1, hint_x, hint, curses.color_pair(20) | curses.A_BOLD)
+        safe_addstr(stdscr, max_y - 1, hint_x - 2, "  ", curses.A_NORMAL)
+        safe_addstr(stdscr, max_y - 1, hint_x, hint, curses.A_REVERSE | curses.A_BOLD)
     else:
         safe_addstr(stdscr, max_y - 1, 2, footer[:max_x - 4], curses.A_REVERSE)
     stdscr.refresh()
