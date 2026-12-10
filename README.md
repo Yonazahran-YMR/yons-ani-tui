@@ -39,6 +39,8 @@ sudo pacman -S python mpv fzf chafa kitty
 
 Install `ani-cli` and/or `toru` from the AUR.
 
+A `PKGBUILD` for `ani-tui-git` is in [`packaging/aur`](packaging/aur).
+
 ### Fedora
 
 ```bash
@@ -105,6 +107,8 @@ On the play screen, choose SUB, DUB or TORRENT, then pick quality and player mod
 ## Settings
 
 Press `s` to open Settings. It edits the same values as `watchlist.json`, without hand-editing the file.
+
+A fresh install starts with the banner name `SCHERMITZ`. Each user can change it in Settings.
 
 | Setting | What it does |
 | :--- | :--- |

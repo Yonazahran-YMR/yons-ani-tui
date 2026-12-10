@@ -635,6 +635,41 @@ def _real_mpv_path():
     return shutil.which("mpv", path=os.pathsep.join(parts))
 
 
+def _monitor_mpv(proc, sock_path, ep, meta):
+    state = {"pos": None, "dur": None}
+    sock = None
+    while proc.poll() is None:
+        try:
+            if sock is None:
+                if not os.path.exists(sock_path):
+                    time.sleep(0.4)
+                    continue
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(0.5)
+                sock.connect(sock_path)
+            pos = _mpv_ipc_query(sock, "time-pos")
+            dur = _mpv_ipc_query(sock, "duration")
+            if pos is not None:
+                state["pos"] = pos
+            if dur is not None:
+                state["dur"] = dur
+        except Exception:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                sock = None
+        time.sleep(1.0)
+    if sock is not None:
+        try:
+            sock.close()
+        except Exception:
+            pass
+    if ep and state["pos"] is not None:
+        _save_ep_pos(ep, state["pos"], state["dur"], meta)
+
+
 def mpv_wrapper(argv):
     real = _real_mpv_path()
     if not real:
@@ -646,13 +681,39 @@ def mpv_wrapper(argv):
     ep = _extract_ep_no(argv)
     meta = _read_current_meta()
     args = subtitle_args_for_mpv(meta, title, ep) if title else []
-    if os.environ.get("ANI_TUI_SUB_DEBUG"):
-        sys.stderr.write(f"[ani-tui] subtitle args: {args}\n")
     env = os.environ.copy()
     if args:
         env.update(sub_delay_env(meta))
-    os.execve(real, [real] + args + list(argv), env)
-    return 0
+    extra = []
+    if ep:
+        _record_ep_history(ep, meta)
+        saved_pos = _get_ep_pos(ep, meta)
+        if saved_pos >= 2 and not any(a.startswith("--start") for a in argv):
+            extra.append(f"--start=+{saved_pos}")
+    sock_path = ""
+    for a in argv:
+        if a.startswith("--input-ipc-server="):
+            sock_path = a.split("=", 1)[1]
+            break
+    if not sock_path:
+        sock_path = os.path.join(CACHE_DIR, f"mpv-{os.getpid()}.sock")
+        try:
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+        except Exception:
+            pass
+        extra.append(f"--input-ipc-server={sock_path}")
+    if os.environ.get("ANI_TUI_SUB_DEBUG"):
+        sys.stderr.write(f"[ani-tui] subtitle args: {args} resume: {extra}\n")
+    try:
+        proc = subprocess.Popen([real] + extra + args + list(argv), env=env)
+    except Exception as exc:
+        sys.stderr.write(f"ani-tui: failed to start mpv: {exc}\n")
+        return 1
+    if not ep:
+        return proc.wait()
+    _monitor_mpv(proc, sock_path, ep, meta)
+    return proc.wait()
 
 
 def sort_items(data):
@@ -1339,6 +1400,25 @@ def render_cover_lines(meta, w, h):
     return []
 
 
+def _truecolor_supported():
+    ct = os.environ.get("COLORTERM", "").lower()
+    term = os.environ.get("TERM", "").lower()
+    return ct in ("truecolor", "24bit") or any(x in term for x in ("kitty", "wezterm", "ghostty", "alacritty"))
+
+
+def _cover_color_mode():
+    if _truecolor_supported():
+        return "full"
+    try:
+        if curses.COLORS >= 256:
+            return "256"
+        if curses.COLORS >= 16:
+            return "16"
+        return "8"
+    except Exception:
+        return "256"
+
+
 _COVER_ANSI = {}
 _CURSOR_RE = re.compile(r"\x1b\[\?[0-9;]*[A-Za-z]")
 
@@ -1720,7 +1800,8 @@ def render_preview_cover(meta, w=22, h=16):
     cpath = ensure_cover(meta)
     if not cpath or not os.path.exists(cpath) or os.path.getsize(cpath) == 0:
         return []
-    cmd = ["chafa", "--probe=off", f"--size={w}x{h}", "--format=symbols", "--colors=256",
+    colors = "full" if _truecolor_supported() else "256"
+    cmd = ["chafa", "--probe=off", f"--size={w}x{h}", "--format=symbols", f"--colors={colors}",
            "--symbols=half", "--dither=none", cpath]
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
@@ -2239,7 +2320,7 @@ def run_mpv_term(mpv_args):
                 vrows = max(5, rows - 4)
                 vo_args += [f"--vo-kitty-rows={vrows}", f"--vo-kitty-cols={vcols}"]
     else:
-        vo_args = ["--vo=tct", "--really-quiet"]
+        vo_args = ["--vo=tct", "--really-quiet", f"--input-ipc-server={sock_path}"]
 
     extra_args = [f"--start=+{saved_pos}"] if saved_pos >= 2 else []
     sub_args = subtitle_args_for_mpv(_read_current_meta(), _media_title_from_args(mpv_args), ep_no)
@@ -2250,48 +2331,47 @@ def run_mpv_term(mpv_args):
         child_env.update(sub_delay_env(_read_current_meta()))
     proc = subprocess.Popen(["mpv"] + vo_args + extra_args + sub_args + list(mpv_args), env=child_env)
 
-    if _is_kitty_term():
-        def _poll_bar():
-            last_bar = None
-            sock = None
-            while not stop_evt.wait(0.5):
-                if proc.poll() is not None:
-                    break
-                try:
-                    if sock is None:
-                        if not os.path.exists(sock_path):
-                            continue
-                        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                        sock.settimeout(0.4)
-                        sock.connect(sock_path)
-                    pos = _mpv_ipc_query(sock, "time-pos")
-                    dur = _mpv_ipc_query(sock, "duration")
-                    if pos is not None:
-                        playback_state["pos"] = pos
-                    if dur is not None:
-                        playback_state["dur"] = dur
-                    if not full:
-                        paused = bool(_mpv_ipc_query(sock, "pause"))
-                        line = _render_status_bar(cols, left_bar, ep_label, pos=pos, dur=dur, paused=paused)
-                        if line != last_bar:
-                            sys.stdout.write(f"\x1b7\x1b[{rows};1H\x1b[7m{line}\x1b[0m\x1b8")
-                            sys.stdout.flush()
-                            last_bar = line
-                except Exception:
-                    if sock is not None:
-                        try:
-                            sock.close()
-                        except Exception:
-                            pass
-                        sock = None
-            if sock is not None:
-                try:
-                    sock.close()
-                except Exception:
-                    pass
+    def _poll_state():
+        last_bar = None
+        sock = None
+        while not stop_evt.wait(0.5):
+            if proc.poll() is not None:
+                break
+            try:
+                if sock is None:
+                    if not os.path.exists(sock_path):
+                        continue
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    sock.settimeout(0.4)
+                    sock.connect(sock_path)
+                pos = _mpv_ipc_query(sock, "time-pos")
+                dur = _mpv_ipc_query(sock, "duration")
+                if pos is not None:
+                    playback_state["pos"] = pos
+                if dur is not None:
+                    playback_state["dur"] = dur
+                if _is_kitty_term() and not full:
+                    paused = bool(_mpv_ipc_query(sock, "pause"))
+                    line = _render_status_bar(cols, left_bar, ep_label, pos=pos, dur=dur, paused=paused)
+                    if line != last_bar:
+                        sys.stdout.write(f"\x1b7\x1b[{rows};1H\x1b[7m{line}\x1b[0m\x1b8")
+                        sys.stdout.flush()
+                        last_bar = line
+            except Exception:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
-        t = threading.Thread(target=_poll_bar, daemon=True)
-        t.start()
+    t = threading.Thread(target=_poll_state, daemon=True)
+    t.start()
 
     try:
         return proc.wait()
@@ -2403,8 +2483,7 @@ def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading
         if actual_cover_h >= 4:
             kitty_img = (cover_path, y, inner_x, cover_w, actual_cover_h)
     else:
-        color_depth = 256 if curses.COLORS >= 256 else (16 if curses.COLORS >= 16 else 8)
-        ansi_lines = render_cover_ansi(meta, cover_w, cover_h, color_depth) if meta else []
+        ansi_lines = render_cover_ansi(meta, cover_w, cover_h, _cover_color_mode()) if meta else []
         if ansi_lines:
             actual_cover_h = min(len(ansi_lines), max(0, (win_y + win_h - 2) - y))
             for i in range(actual_cover_h):
