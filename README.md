@@ -108,6 +108,8 @@ On the play screen, choose SUB, DUB or TORRENT, then pick quality and player mod
 
 Press `s` to open Settings. It edits the same values as `watchlist.json`, without hand-editing the file.
 
+A fresh install starts with the banner name `SCHERMITZ`. Each user can change it in Settings.
+
 | Setting | What it does |
 | :--- | :--- |
 | Name | Banner text in the top-left. Up to 14 characters, shortened automatically so it does not hit the status box |
