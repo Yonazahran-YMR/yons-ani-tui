@@ -1,0 +1,20 @@
+pkgbase = ani-tui-git
+	pkgdesc = Curses TUI for anime watchlists, AniList metadata, covers and streaming via ani-cli or toru
+	pkgver = r0.0000000
+	pkgrel = 1
+	url = https://github.com/Yonazahran-YMR/yons-ani-tui
+	arch = any
+	license = MIT
+	makedepends = git
+	depends = python
+	depends = mpv
+	depends = fzf
+	optdepends = ani-cli: stream source
+	optdepends = toru: torrent stream source
+	optdepends = chafa: ANSI covers on terminals without kitty graphics
+	optdepends = kitty: high-resolution covers and in-terminal video
+	optdepends = python-pillow: 2x titles in kitty fzf previews
+	source = git+https://github.com/Yonazahran-YMR/yons-ani-tui.git#branch=universal
+	sha256sums = SKIP
+
+pkgname = ani-tui-git

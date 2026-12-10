@@ -1,0 +1,31 @@
+# Maintainer: Abednego Valentinus <azaryaenka@gmail.com>
+pkgname=ani-tui-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc="Curses TUI for anime watchlists, AniList metadata, covers and streaming via ani-cli or toru"
+arch=('any')
+url="https://github.com/Yonazahran-YMR/yons-ani-tui"
+license=('MIT')
+depends=('python' 'mpv' 'fzf')
+makedepends=('git')
+optdepends=(
+  'ani-cli: stream source'
+  'toru: torrent stream source'
+  'chafa: ANSI covers on terminals without kitty graphics'
+  'kitty: high-resolution covers and in-terminal video'
+  'python-pillow: 2x titles in kitty fzf previews'
+)
+source=("git+$url.git#branch=universal")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/yons-ani-tui"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+package() {
+  cd "$srcdir/yons-ani-tui"
+  install -Dm755 ani-tui "$pkgdir/usr/bin/ani-tui"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

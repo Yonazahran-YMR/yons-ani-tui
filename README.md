@@ -39,6 +39,8 @@ sudo pacman -S python mpv fzf chafa kitty
 
 Install `ani-cli` and/or `toru` from the AUR.
 
+A `PKGBUILD` for `ani-tui-git` is in [`packaging/aur`](packaging/aur).
+
 ### Fedora
 
 ```bash
