@@ -1339,6 +1339,25 @@ def render_cover_lines(meta, w, h):
     return []
 
 
+def _truecolor_supported():
+    ct = os.environ.get("COLORTERM", "").lower()
+    term = os.environ.get("TERM", "").lower()
+    return ct in ("truecolor", "24bit") or any(x in term for x in ("kitty", "wezterm", "ghostty", "alacritty"))
+
+
+def _cover_color_mode():
+    if _truecolor_supported():
+        return "full"
+    try:
+        if curses.COLORS >= 256:
+            return "256"
+        if curses.COLORS >= 16:
+            return "16"
+        return "8"
+    except Exception:
+        return "256"
+
+
 _COVER_ANSI = {}
 _CURSOR_RE = re.compile(r"\x1b\[\?[0-9;]*[A-Za-z]")
 
@@ -1720,7 +1739,8 @@ def render_preview_cover(meta, w=22, h=16):
     cpath = ensure_cover(meta)
     if not cpath or not os.path.exists(cpath) or os.path.getsize(cpath) == 0:
         return []
-    cmd = ["chafa", "--probe=off", f"--size={w}x{h}", "--format=symbols", "--colors=256",
+    colors = "full" if _truecolor_supported() else "256"
+    cmd = ["chafa", "--probe=off", f"--size={w}x{h}", "--format=symbols", f"--colors={colors}",
            "--symbols=half", "--dither=none", cpath]
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
@@ -2403,8 +2423,7 @@ def draw_details(stdscr, win_y, win_x, win_h, win_w, item, syn_scroll=0, loading
         if actual_cover_h >= 4:
             kitty_img = (cover_path, y, inner_x, cover_w, actual_cover_h)
     else:
-        color_depth = 256 if curses.COLORS >= 256 else (16 if curses.COLORS >= 16 else 8)
-        ansi_lines = render_cover_ansi(meta, cover_w, cover_h, color_depth) if meta else []
+        ansi_lines = render_cover_ansi(meta, cover_w, cover_h, _cover_color_mode()) if meta else []
         if ansi_lines:
             actual_cover_h = min(len(ansi_lines), max(0, (win_y + win_h - 2) - y))
             for i in range(actual_cover_h):
